@@ -1,9 +1,9 @@
-/* N32H473CEU8, 512 KiB Flash, SRAM3 in its reset system-SRAM mapping. */
+/* N32H473CEU8 App partition, SRAM3 in its reset system-SRAM mapping. */
 ENTRY(Reset_Handler)
 
 MEMORY
 {
-    FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K
+    FLASH (rx) : ORIGIN = 0x08016000, LENGTH = 168K
     RAM  (rwx) : ORIGIN = 0x20000000, LENGTH = 188K
     STACK (rw) : ORIGIN = 0x2002F000, LENGTH = 4K
 }
