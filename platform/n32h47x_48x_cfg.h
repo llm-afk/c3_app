@@ -3,10 +3,21 @@
 
 #include <stdint.h>
 
+/* CMSIS priorities. Lower numbers preempt higher numbers. */
+#define IRQ_PRIORITY_ADC_DMA   0u
+#define IRQ_PRIORITY_FDCAN     2u
+#define IRQ_PRIORITY_RTOS_API  5u
+#define IRQ_PRIORITY_RTOS      15u
+
 extern volatile uint16_t analog_adc1[3], analog_adc2[2], analog_adc3[1];
+/* Two 32-bit frames per SPI, ordered as received. DMA half/full flags
+   identify the completed frame. */
+extern volatile uint16_t encoder_main_rx[4], encoder_aux_rx[4];
 
 void Peripherals_Init(void);
-/* Starts the sampling time base after initialization, with the bridge disabled. */
-void analog_start_sampling(void);
+
+enum {
+    PWM_HALF_PERIOD_TICKS = 5000
+};
 
 #endif

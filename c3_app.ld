@@ -69,6 +69,7 @@ SECTIONS
     } > RAM AT> FLASH :ram
     _sidata = LOADADDR(.data);
 
+    /* Reset_Handler clears .bss in RAM; it has no load image. */
     .bss (NOLOAD) : ALIGN(4)
     {
         _sbss = .;
@@ -76,7 +77,7 @@ SECTIONS
         . = ALIGN(8);
         _ebss = .;
         PROVIDE(end = .);
-    } > RAM :ram
+    } > RAM :NONE
 
     ASSERT(g_pfnVectors == ORIGIN(FLASH), "Vector table must start at the Flash base")
     ASSERT((_estack & 7) == 0, "MSP must be 8-byte aligned")

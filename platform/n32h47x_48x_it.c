@@ -1,4 +1,22 @@
+#include "FreeRTOS.h"
+#include "task.h"
 #include "n32h47x_48x_dma.h"
+#include "n32h47x_48x_fdcan.h"
+
+void Platform_RtosFail(void)
+{
+    __disable_irq();
+    while (1) {
+        __NOP();
+    }
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t task, char *task_name)
+{
+    (void)task;
+    (void)task_name;
+    Platform_RtosFail();
+}
 
 void NMI_Handler(void)
 {
@@ -40,19 +58,7 @@ void DMA1_Channel1_IRQHandler(void)
     DMA_ClearFlag(DMA_FLAG_TC1, DMA1);
 }
 
-#include "n32h47x_48x_tim.h"
-
-volatile uint32_t phase_break_count;
-volatile uint32_t phase_break_comp_flags;
-
-void ATIM1_BRK_IRQHandler(void)
+void FDCAN1_INT0_IRQHandler(void)
 {
-    if (ATIM1->STS & TIM_FLAG_BREAK)
-    {
-        /* Latch the first trip until explicit recovery or reset. */
-        TIM_ConfigInt(ATIM1, TIM_INT_BREAK, DISABLE);
-        phase_break_comp_flags = COMP->INTSTS & 0x3fu;
-        ++phase_break_count;
-        TIM_ClearFlag(ATIM1, TIM_FLAG_BREAK);
-    }
+    FDCAN_ClearFlag(FDCAN1, FDCAN_FLAG_RX_FIFO0_NEW_MESSAGE);
 }

@@ -1,3 +1,14 @@
+# 1.0.2
+
+1. 将 ATIM1、三路 ADC 和编码器采样统一在 `Peripherals_Init()` 中启动。ATIM1 以 20 kHz 运行，在 PWM 顶点触发三相电流、母线电压和两路 NTC 的 ADC 转换与循环 DMA。PWM 主输出上电保持关闭。
+2. 移除六路比较器刹车、门限 DAC 和 GTIM9 消隐配置。DAC3、DAC4 用于调试输出。
+3. 配置 SPI1 主编码器和 SPI3 副编码器，片选分别为 PB7 和 PA15。初始化时设置编码器的 4Z 轴组合，采样由同步于 ATIM1 的 GTIM1、GTIM2 和 DMA 驱动，频率分别为 20 kHz 和 1 kHz。
+4. 配置 CAN FD、BRS、发送自动重发及发送延迟补偿。收发 FIFO 各 4 项，接收中断仅清除 FIFO0 新消息标志。
+5. 移植 FreeRTOS V11.3.0 和 SEGGER RTT。系统 tick 为 2 kHz，ADC DMA、FDCAN 和 RTOS 内核中断优先级分别为 0、2 和 15。PB9 状态灯上电默认关闭，`led_task` 每 10 ms 更新灯态，每 10 秒切换常灭、常亮和闪烁。
+6. 增加 `sys_params` 模块。上电从 FlashDB 加载登记参数，运行时可按表下标向 `sys_params_task` 提交保存请求。同一参数的待处理请求可以合并，当前参数表为空。
+7. 增加 `sys_log_printf()`，用于向 FlashDB 的 `log` 分区追加格式化文本。具体故障事件及 Flash 擦写时机由后续系统状态管理接入。
+8. 将 `.bss` 从 ELF 加载段移除，保留启动时由 `Reset_Handler` 清零的流程。
+
 # 1.0.1
 
 1. 将 App 链接到 168 KiB 的应用分区，地址范围为 `0x08016000` 至 `0x0803FFFF`，同步设置中断向量表地址以配合 Boot 跳转。
