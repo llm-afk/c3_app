@@ -1,24 +1,26 @@
 #include "sys_params.h"
+#include "axis.h"
+#include "axis_encoder.h"
+#include "com_can.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "flashdb.h"
-#include "fal_cfg.h"
-#include <string.h>
 
 typedef struct {
     const char *key;
-    void *const *ram;
+    void *ram;
     size_t size;
 } sys_param_t;
 
 static const sys_param_t param_table[] = {
-    { NULL, NULL, 0 },
+    {"node_id",          &node_id,          sizeof(node_id)},
+    {"axis_encoder_cfg", &axis_encoder_cfg, sizeof(axis_encoder_cfg)},
+    {"axis_cfg",         &axis_cfg,         sizeof(axis_cfg)},
 };
 
-/* The last entry marks the end of the table. */
-static const size_t param_count = sizeof param_table / sizeof param_table[0] - 1u;
+static const size_t param_count = sizeof(param_table) / sizeof(param_table[0]);
 static struct fdb_kvdb params_db;
-static bool save_pending[sizeof param_table / sizeof param_table[0]];
+static bool save_pending[sizeof(param_table) / sizeof(param_table[0])];
 static TaskHandle_t params_task;
 
 void sys_params_load(void)
@@ -28,7 +30,7 @@ void sys_params_load(void)
     }
 
     const sys_param_t *entry = param_table;
-    while (entry->key != NULL) {
+    while (entry != param_table + param_count) {
         const sys_param_t *param = entry++;
         struct fdb_kv kv;
         if (fdb_kv_get_obj(&params_db, param->key, &kv) == NULL) {
@@ -39,7 +41,7 @@ void sys_params_load(void)
         }
 
         struct fdb_blob blob;
-        fdb_blob_make(&blob, *param->ram, param->size);
+        fdb_blob_make(&blob, param->ram, param->size);
         fdb_kv_to_blob(&kv, &blob);
         fdb_blob_read((fdb_db_t)&params_db, &blob);
     }
@@ -64,7 +66,6 @@ void sys_params_request_save(size_t index)
 void sys_params_task(void *argument)
 {
     (void)argument;
-    static _Alignas(uint32_t) uint8_t snapshot[FLASH_PAGE_SIZE];
 
     taskENTER_CRITICAL();
     params_task = xTaskGetCurrentTaskHandle();
@@ -76,6 +77,7 @@ void sys_params_task(void *argument)
             const size_t pending_index = index++;
             taskENTER_CRITICAL();
             const bool pending = save_pending[pending_index];
+            save_pending[pending_index] = false;
             taskEXIT_CRITICAL();
 
             if (!pending) {
@@ -83,19 +85,9 @@ void sys_params_task(void *argument)
             }
 
             const sys_param_t *param = &param_table[pending_index];
-            const bool fits = param->size <= sizeof snapshot;
-            taskENTER_CRITICAL();
-            save_pending[pending_index] = false;
-            if (fits) {
-                memcpy(snapshot, *param->ram, param->size);
-            }
-            taskEXIT_CRITICAL();
-
-            if (fits) {
-                struct fdb_blob blob;
-                fdb_blob_make(&blob, snapshot, param->size);
-                fdb_kv_set_blob(&params_db, param->key, &blob);
-            }
+            struct fdb_blob blob;
+            fdb_blob_make(&blob, param->ram, param->size);
+            fdb_kv_set_blob(&params_db, param->key, &blob);
         }
         xTaskNotifyWait(0u, 0u, NULL, portMAX_DELAY);
     }

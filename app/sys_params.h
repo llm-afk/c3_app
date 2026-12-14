@@ -6,7 +6,7 @@
 /* Load registered values at startup. Missing keys retain their defaults. */
 void sys_params_load(void);
 
-/* Request a save by zero-based table index from task context. */
+/* Request an asynchronous save by table index. The value must stay stable during the write. */
 void sys_params_request_save(size_t index);
 
 void sys_params_task(void *argument);

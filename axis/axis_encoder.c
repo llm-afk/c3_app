@@ -1,0 +1,126 @@
+#include "axis_encoder.h"
+#include "axis_misc.h"
+
+axis_encoder_cfg_t axis_encoder_cfg = {
+    .pll_bw_hz = 200.0f,
+};
+axis_encoder_fb_t axis_encoder_fb;
+axis_encoder_output_t axis_encoder_output;
+
+static struct {
+    bool initialized;
+    uint16_t last_angle;
+    int64_t position_counts;
+    float phase_error;
+    float counts_per_tick;
+    float phase_gain;
+    float speed_gain;
+    float joint_rad_per_count;
+    float joint_speed_scale;
+    float electrical_speed_scale;
+} enc;
+
+static uint16_t align_direction(uint16_t raw, bool reverse)
+{
+    return reverse ? (uint16_t)(0u - raw) : raw;
+}
+
+static uint16_t electrical_angle(uint16_t angle)
+{
+    const uint16_t delta = (uint16_t)(angle - axis_encoder_cfg.electrical_zero);
+    return (uint16_t)((uint32_t)delta * axis_encoder_cfg.pole_pairs);
+}
+
+static uint16_t gcd(uint16_t a, uint16_t b)
+{
+    while (b != 0u) {
+        const uint16_t remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    return a;
+}
+
+// 仅在上电时，用副编码器确定主轴圈数，圈内位置由主编码器决定。
+static int64_t restore_position_counts(uint16_t pri_raw, uint16_t sec_raw)
+{
+    const axis_encoder_cfg_t *cfg = &axis_encoder_cfg;
+    const uint16_t pri = (uint16_t)(pri_raw - cfg->pri_zero);
+    const uint16_t sec = (uint16_t)(sec_raw - cfg->sec_zero);
+    // 齿数比约分为 p/q，主轴转 q 圈时两路读数首次同时重复。
+    const uint16_t divisor = gcd(cfg->pri_teeth, cfg->sec_teeth);
+    const int64_t p = cfg->pri_teeth / divisor;
+    const int64_t q = cfg->sec_teeth / divisor;
+    const int64_t period = q * 65536;
+    int64_t best_error = period;
+    int64_t position = 0;
+
+    // 将副轴的预测值和实测值都乘 q，按环形距离选最近的一圈。
+    for (int64_t candidate = pri; candidate < period; candidate += 65536) {
+        const int64_t predicted = candidate * p % period;
+        int64_t error = predicted - sec * q;
+        if (error < 0) error = -error;
+        if (error > period / 2) error = period - error;
+        if (error < best_error) {
+            best_error = error;
+            position = candidate;
+        }
+    }
+
+    return position >= period / 2 ? position - period : position;
+}
+
+void axis_encoder_init(void)
+{
+    enc.initialized = false;
+    if (!axis_encoder_fb.pri_valid || !axis_encoder_fb.sec_valid) return;
+
+    const uint16_t pri = align_direction(axis_encoder_fb.pri_raw, axis_encoder_cfg.pri_reverse);
+    const uint16_t sec = align_direction(axis_encoder_fb.sec_raw, axis_encoder_cfg.sec_reverse);
+    const float dt = axis_encoder_cfg.period_s;
+    const float rad_per_count = AXIS_TWO_PI_F / 65536.0f;
+
+    // 临界阻尼二阶 PLL。将速度的 -3 dB 带宽换算为自然频率。
+    const float z = AXIS_TWO_PI_F * axis_encoder_cfg.pll_bw_hz * dt * 1.553774f;
+    const float g = 1.0f / (1.0f + 0.5f * z);
+
+    enc.last_angle = pri;
+    enc.position_counts = restore_position_counts(pri, sec);
+    enc.phase_error = 0.0f;
+    enc.counts_per_tick = 0.0f;
+    enc.phase_gain = 2.0f * z * g * g;
+    enc.speed_gain = z * z * g * g;
+    enc.joint_rad_per_count = rad_per_count / axis_encoder_cfg.gear_ratio;
+    enc.joint_speed_scale = enc.joint_rad_per_count / dt;
+    enc.electrical_speed_scale = rad_per_count * axis_encoder_cfg.pole_pairs / dt;
+    axis_encoder_output = (axis_encoder_output_t){0};
+    axis_encoder_output.theta_e = electrical_angle(enc.last_angle);
+    axis_encoder_output.position_rad = (float)enc.position_counts * enc.joint_rad_per_count;
+    enc.initialized = true;
+}
+
+void axis_encoder_loop(void)
+{
+    if (!enc.initialized) return;
+    if (!axis_encoder_fb.pri_valid) {
+        // 保持输出，下一帧的增量会覆盖丢失的采样周期。
+        enc.phase_error -= enc.counts_per_tick;
+        return;
+    }
+    const uint16_t angle = align_direction(axis_encoder_fb.pri_raw, axis_encoder_cfg.pri_reverse);
+    axis_encoder_output.theta_e = electrical_angle(angle);
+
+    // 跨过零码时仍按最短方向累加，避免多圈位置在浮点累加中丢失小增量。
+    const int32_t delta = (int32_t)(uint16_t)(angle - enc.last_angle + 32768) - 32768;
+    enc.last_angle = angle;
+    enc.position_counts += delta;
+
+    // PLL 只跟踪本拍预测误差，速度单位为码/拍。
+    enc.phase_error += (float)delta - enc.counts_per_tick;
+    enc.counts_per_tick += enc.speed_gain * enc.phase_error;
+    enc.phase_error -= enc.phase_gain * enc.phase_error;
+
+    axis_encoder_output.position_rad = (float)enc.position_counts * enc.joint_rad_per_count;
+    axis_encoder_output.speed_rad_s = enc.counts_per_tick * enc.joint_speed_scale;
+    axis_encoder_output.omega_e_rad_s = enc.counts_per_tick * enc.electrical_speed_scale;
+}

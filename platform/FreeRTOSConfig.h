@@ -1,7 +1,7 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
 
-#include "platform.h"
+#include "n32h47x_48x_cfg.h"
 
 #define configCPU_CLOCK_HZ                   (SystemCoreClock)
 #define configTICK_RATE_HZ                   2000u

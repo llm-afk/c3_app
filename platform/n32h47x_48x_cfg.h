@@ -1,12 +1,13 @@
 #ifndef N32H47X_48X_CFG_H
 #define N32H47X_48X_CFG_H
 
+#include "n32h47x_48x.h"
 #include <stdint.h>
 
 /* CMSIS priorities. Lower numbers preempt higher numbers. */
 #define IRQ_PRIORITY_ADC_DMA   0u
-#define IRQ_PRIORITY_FDCAN     2u
 #define IRQ_PRIORITY_RTOS_API  5u
+#define IRQ_PRIORITY_FDCAN     IRQ_PRIORITY_RTOS_API
 #define IRQ_PRIORITY_RTOS      15u
 
 extern volatile uint16_t analog_adc1[3], analog_adc2[2], analog_adc3[1];
