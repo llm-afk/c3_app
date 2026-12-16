@@ -75,11 +75,13 @@ static inline uint8_t canfd_len_to_dlc(unsigned len)
     }
 }
 
-extern uint16_t node_id;
+uint16_t com_can_node(void);
 
 extern const com_can_ops_t com_can_ops;
 extern QueueHandle_t com_can_rx_queue;
 
+void com_can_rx_lost(void);
+void com_can_init(void);
 void com_can_task(void *argument);
 
 #endif

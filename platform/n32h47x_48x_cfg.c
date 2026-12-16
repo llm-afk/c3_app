@@ -4,6 +4,7 @@
 #include "n32h47x_48x_conf.h"
 #include "sys_led.h"
 #include "com_can.h"
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -369,7 +370,7 @@ static void init_fdcan(void)
 {
     enum { RX_FIFO_COUNT = 64, TX_FIFO_COUNT = 32 };
     static FDCAN_MsgRamType message_info;
-    static uint32_t message_ram[(RX_FIFO_COUNT + TX_FIFO_COUNT) * FDCAN_DATA_BYTES_64];
+    static uint32_t message_ram[1 + (RX_FIFO_COUNT + TX_FIFO_COUNT) * FDCAN_DATA_BYTES_64];
     FDCAN_InitType cfg = {
         .FrameFormat = FDCAN_FRAME_FD_BRS,
         .Mode = FDCAN_MODE_NORMAL,
@@ -382,6 +383,7 @@ static void init_fdcan(void)
         .DataTimeSeg1 = 7,
         .DataTimeSeg2 = 2,
         .MsgRamStrAddr = (uint32_t)message_ram,
+        .StdFilterSize = 1,
         .RxFifo0Size = RX_FIFO_COUNT,
         .RxFifo0DataSize = FDCAN_DATA_BYTES_64,
         .RxFifo1DataSize = FDCAN_DATA_BYTES_8,
@@ -394,6 +396,18 @@ static void init_fdcan(void)
     };
     if (FDCAN_Init(FDCAN1, &cfg) != SUCCESS) return;
 
+    // FlashDB 已完成加载。硬件筛选和任务采用同一个上电节点号。
+    const uint16_t node = com_can_node();
+    FDCAN_FilterType filter = {
+        .IdType = FDCAN_STANDARD_ID,
+        .FilterType = FDCAN_FILTER_DUAL,
+        .FilterConfig = FDCAN_FILTER_TO_RXFIFO0,
+        .FilterID1 = MSG_ID_RPDO_5 + node,
+        .FilterID2 = MSG_ID_SDO_CLI + node,
+    };
+    FDCAN_ConfigFilter(FDCAN1, &filter);
+    FDCAN_ConfigGlobalFilter(FDCAN1, FDCAN_REJECT_STD, FDCAN_REJECT_EXT,
+                             FDCAN_REJECT_STD_REMOTE, FDCAN_REJECT_EXT_REMOTE);
     FDCAN_ConfigFifoWatermark(FDCAN1, FDCAN_RX_FIFO0, 1);
     FDCAN_ConfigRxFifoMode(FDCAN1, FDCAN_RX_FIFO0, FDCAN_RX_FIFO_BLOCKING);
     FDCAN_ConfigTxDelayCompensation(FDCAN1, 4, 4);
@@ -402,7 +416,7 @@ static void init_fdcan(void)
     FDCAN_ConfigIntLine(FDCAN1, FDCAN_INT_RX_FIFO0_NEW_MESSAGE, FDCAN_INTERRUPT_LINE0);
     FDCAN_ActivateInt(FDCAN1, FDCAN_INT_RX_FIFO0_NEW_MESSAGE, 0);
     NVIC_SetPriority(FDCAN1_INT0_IRQn, IRQ_PRIORITY_FDCAN);
-    /* com_can_task enables the IRQ after creating the RX queue. */
+    /* Enable RX interrupts in the CAN task once the scheduler is running. */
     FDCAN_Start(FDCAN1);
 }
 
@@ -477,22 +491,25 @@ static void init_timers(void)
     TIM_ClearFlag(ATIM1, TIM_FLAG_UPDATE);
 }
 
+/* The differential ADC and each single-ended comparator have the same codes/A. */
+#define ADC_VREF_V             3.3f
+#define VBUS_DIVIDER_RATIO     31.0f
+#define SHUNT_OHM              0.002f
+#define CURRENT_INPUT_DIVIDER  0.5f
+#define CURRENT_DIFF_GAIN      16.0f
+#define CURRENT_CODES_PER_A    (SHUNT_OHM * CURRENT_INPUT_DIVIDER * CURRENT_DIFF_GAIN * 2048.0f / ADC_VREF_V)
+
 /* Phase overcurrent: PGA P/N -> COMP1..6 -> ATIM1 BREAK.
    The six comparators share one active-high blanking signal, GTIM9_OC5. */
-#define OCP_SHUNT_OHM        0.002f
-#define OCP_INPUT_DIVIDER    0.5f
-#define OCP_DIFF_GAIN        16.0f
-#define OCP_VREF_V           3.3f
-
-/* Single-ended PGA swing is half the differential swing, centered at midscale. */
-#define OCP_CODES_PER_A (OCP_SHUNT_OHM * OCP_INPUT_DIVIDER * OCP_DIFF_GAIN * 2048.0f / OCP_VREF_V)
-
 enum {
     GTIM9_TICKS_PER_US = 200,
     PWM_TICKS = 2 * PWM_HALF_PERIOD_TICKS,
     GTIM9_PERIOD_TICKS = 2 * PWM_TICKS, /* distinguish this crest from the next */
     BLANK_HALF_TICKS = 3 * GTIM9_TICKS_PER_US,
     BLANK_GAP_TICKS = GTIM9_TICKS_PER_US,
+    NEUTRAL_EDGE = PWM_TICKS / 4,
+    NEUTRAL_BLANK_END = NEUTRAL_EDGE + BLANK_HALF_TICKS,
+    PWM_ENABLE_TICK = NEUTRAL_EDGE + 110, /* 中性换相后 0.55 µs */
     PWM_DEADLINE_TICKS = 4500, /* CC1 at crest + 22.5 us unless rescheduled */
     OC5_FORCE_LOW = 0x80,
     OC5_TOGGLE = 0x60,
@@ -505,6 +522,12 @@ typedef struct {
 } blank_edge_t;
 
 static blank_edge_t edges[BLANK_EDGE_COUNT];
+/* 写入和消费都在同一次 ADC DMA 中断内，避免读到上一拍的活动寄存器。 */
+static struct {
+    int a, b, c;
+    bool pending;
+} pwm;
+
 static struct {
     unsigned tail;
     int last_end;        /* signed ticks relative to the next crest */
@@ -532,7 +555,7 @@ static void init_comparator(COMPX comp, COMP_CTRL_INPSEL input, COMP_CTRL_INMSEL
 static void init_break_sources(void)
 {
     static const DACX channels[] = {DAC1, DAC2, DAC5, DAC6, DAC7, DAC8};
-    const float delta = axis_cfg.hw_overcurrent_a * OCP_CODES_PER_A + 0.5f;
+    const float delta = axis_cfg.hw_overcurrent_a * CURRENT_CODES_PER_A + 0.5f;
     /* Invalid settings select zero current instead of wrapping the 12-bit DAC. */
     const uint16_t threshold_code = 2048u + ((delta >= 1.0f && delta < 2048.0f) ? (uint16_t)delta : 0u);
     DAC_InitType cfg;
@@ -600,22 +623,43 @@ static void init_overcurrent(void)
     NVIC_EnableIRQ(GTIM9_IRQn);
 }
 
-/* DMA error or missing PWM submission. Leave blank.started set so a later
-   write_pwm() cannot restart DMA. This path also sets the ATIM1 BREAK flag. */
-static void pwm_abort(void)
+static void stop_blanking(void)
 {
-    ATIM1->BKDT &= ~TIM_BKDT_MOEN;
-    TIM_GenerateEvent(ATIM1, TIM_EVT_SRC_BREAK);
     TIM_ConfigInt(GTIM9, TIM_INT_CC1, DISABLE);
     TIM_EnableDma(GTIM9, TIM_DMA_CC4, DISABLE);
     DMA_EnableChannel(DMA1_CH6, DISABLE);
     GTIM9->CCMOD3 = OC5_FORCE_LOW;
+    pwm.pending = false;
+    blank.started = false;
+    blank.tail = 0;
+}
+
+static volatile axis_fault_t pwm_trip;
+
+static axis_fault_t read_pwm_trip(void)
+{
+    if (pwm_trip) return pwm_trip;
+    return (ATIM1->STS & TIM_FLAG_BREAK) ? AXIS_FAULT_BREAK : AXIS_FAULT_NONE;
+}
+
+static void pwm_abort(axis_fault_t cause)
+{
+    ATIM1->BKDT &= ~TIM_BKDT_MOEN;
+    // 在软件触发 BREAK 之前记下首因，避免把 DMA/时序问题误报为硬件过流。
+    if (!pwm_trip) {
+        if (ATIM1->STS & TIM_FLAG_BREAK) pwm_trip = AXIS_FAULT_BREAK;
+        else if (DMA1->INTSTS & DMA_INT_ERR6) pwm_trip = AXIS_FAULT_PWM_DMA;
+        else if (blank.started && (GTIM9->STS & TIM_FLAG_CC1)) pwm_trip = AXIS_FAULT_PWM_DEADLINE;
+        else pwm_trip = cause;
+    }
+    TIM_GenerateEvent(ATIM1, TIM_EVT_SRC_BREAK);
+    stop_blanking();
 }
 
 void DMA1_Channel6_IRQHandler(void)
 {
     if (DMA1->INTSTS & DMA_INT_ERR6) {
-        pwm_abort();
+        pwm_abort(AXIS_FAULT_PWM_DMA);
         DMA_ClearFlag(DMA_FLAG_GL6, DMA1);
     }
 }
@@ -623,7 +667,7 @@ void DMA1_Channel6_IRQHandler(void)
 void GTIM9_IRQHandler(void)
 {
     if (GTIM9->STS & TIM_FLAG_CC1) {
-        pwm_abort();
+        pwm_abort(AXIS_FAULT_PWM_DEADLINE);
         TIM_ClearFlag(GTIM9, TIM_FLAG_CC1);
     }
 }
@@ -700,6 +744,8 @@ static void prepare_blanking(int crest, int a, int b, int c)
 static inline void start_blanking(void)
 {
     /* Arm both requests together after the first targets are in place. */
+    DMA1_CH6->MADDR = (uint32_t)edges;
+    DMA_SetCurrDataCounter(DMA1_CH6, 2 * BLANK_EDGE_COUNT);
     GTIM9->STS = ~(uint32_t)(TIM_FLAG_CC1 | TIM_FLAG_CC4);
     DMA1_CH6->CHCFG |= DMA_CHCFG1_CHEN;
     GTIM9->CCMOD3 = OC5_TOGGLE;
@@ -707,29 +753,187 @@ static inline void start_blanking(void)
     blank.started = true;
 }
 
-/* Submit once per crest, including the first submission with the bridge off.
-   Publish DMA targets before arming the deadline and writing PWM preloads. */
-static void write_pwm(const axis_pwm_duty_t *duty)
+static void set_pwm(const axis_pwm_duty_t *duty)
 {
     const int top = PWM_HALF_PERIOD_TICKS;
-    const int a = (int)(duty->duty_a * top + 0.5f);
-    const int b = (int)(duty->duty_b * top + 0.5f);
-    const int c = (int)(duty->duty_c * top + 0.5f);
+    pwm.a = (int)(duty->duty_a * top + 0.5f);
+    pwm.b = (int)(duty->duty_b * top + 0.5f);
+    pwm.c = (int)(duty->duty_c * top + 0.5f);
+    ATIM1->CCDAT3 = pwm.a;
+    ATIM1->CCDAT2 = pwm.b;
+    ATIM1->CCDAT1 = pwm.c;
+    pwm.pending = true;
+}
+
+void platform_blanking_update(void)
+{
+    /* 没有新提交时不续期。正常关桥已撤销截止事件，运行中漏交则由 CH1 刹车。 */
+    if (!pwm.pending) return;
+    pwm.pending = false;
+    if ((ATIM1->STS & TIM_FLAG_BREAK) || (DMA1->INTSTS & DMA_INT_ERR6) ||
+        (blank.started && (GTIM9->STS & TIM_FLAG_CC1))) {
+        pwm_abort(AXIS_FAULT_PWM_DEADLINE);
+        return;
+    }
 
     const unsigned next = GTIM9->CNT < PWM_TICKS ? PWM_TICKS : 0u;
-    prepare_blanking(next, a, b, c);
+    prepare_blanking(next, pwm.a, pwm.b, pwm.c);
     __DMB();
     GTIM9->CCDAT1 = next + PWM_DEADLINE_TICKS;
     if (!blank.started) start_blanking();
+}
 
-    ATIM1->CCDAT3 = a;
-    ATIM1->CCDAT2 = b;
-    ATIM1->CCDAT1 = c;
+static void read_current(axis_phase_current_t *current)
+{
+    /* Positive phase current lowers the differential ADC code. */
+    const float amps_per_code = 1.0f / CURRENT_CODES_PER_A;
+    current->ia = (2048.0f - analog_adc1[0]) * amps_per_code;
+    current->ib = (2048.0f - analog_adc2[0]) * amps_per_code;
+    current->ic = (2048.0f - analog_adc3[0]) * amps_per_code;
+}
+
+static float read_vbus(void)
+{
+    return analog_adc1[1] * (VBUS_DIVIDER_RATIO * ADC_VREF_V / 4096.0f);
+}
+
+/* Celsius at ADC codes 16, 32, ..., 4080. Generated from the NTC Beta equation. */
+
+/* Driver NCP18XV103J03RB, 10 kOhm pull-up. */
+static const float drv_ntc_c[] = {
+    244.132505f, 200.353416f, 177.931543f, 163.212202f, 152.398209f, 143.919359f, 136.982530f, 131.134299f,
+    126.092449f, 121.670056f, 117.737269f, 114.200425f, 110.989869f, 108.052468f, 105.346824f, 102.840087f,
+    100.505777f, 98.322257f, 96.271629f, 94.338930f, 92.511531f, 90.778680f, 89.131150f, 87.560971f,
+    86.061209f, 84.625802f, 83.249413f, 81.927329f, 80.655361f, 79.429775f, 78.247226f, 77.104709f,
+    75.999511f, 74.929180f, 73.891488f, 72.884408f, 71.906090f, 70.954838f, 70.029101f, 69.127448f,
+    68.248564f, 67.391232f, 66.554327f, 65.736806f, 64.937700f, 64.156109f, 63.391191f, 62.642164f,
+    61.908294f, 61.188895f, 60.483325f, 59.790980f, 59.111293f, 58.443729f, 57.787786f, 57.142989f,
+    56.508889f, 55.885065f, 55.271113f, 54.666655f, 54.071331f, 53.484798f, 52.906733f, 52.336825f,
+    51.774782f, 51.220322f, 50.673181f, 50.133102f, 49.599842f, 49.073170f, 48.552863f, 48.038709f,
+    47.530504f, 47.028052f, 46.531167f, 46.039669f, 45.553385f, 45.072150f, 44.595805f, 44.124195f,
+    43.657174f, 43.194600f, 42.736334f, 42.282246f, 41.832206f, 41.386093f, 40.943787f, 40.505173f,
+    40.070139f, 39.638578f, 39.210386f, 38.785461f, 38.363705f, 37.945024f, 37.529324f, 37.116517f,
+    36.706515f, 36.299234f, 35.894591f, 35.492506f, 35.092901f, 34.695701f, 34.300831f, 33.908218f,
+    33.517793f, 33.129486f, 32.743230f, 32.358960f, 31.976611f, 31.596120f, 31.217425f, 30.840467f,
+    30.465186f, 30.091524f, 29.719424f, 29.348830f, 28.979687f, 28.611941f, 28.245539f, 27.880428f,
+    27.516558f, 27.153877f, 26.792334f, 26.431882f, 26.072470f, 25.714051f, 25.356577f, 25.000000f,
+    24.644274f, 24.289353f, 23.935190f, 23.581741f, 23.228959f, 22.876800f, 22.525219f, 22.174172f,
+    21.823615f, 21.473503f, 21.123792f, 20.774439f, 20.425399f, 20.076629f, 19.728086f, 19.379724f,
+    19.031501f, 18.683372f, 18.335293f, 17.987220f, 17.639108f, 17.290913f, 16.942589f, 16.594091f,
+    16.245373f, 15.896390f, 15.547094f, 15.197438f, 14.847376f, 14.496859f, 14.145837f, 13.794263f,
+    13.442085f, 13.089254f, 12.735717f, 12.381421f, 12.026314f, 11.670342f, 11.313448f, 10.955577f,
+    10.596670f, 10.236669f, 9.875514f, 9.513144f, 9.149494f, 8.784501f, 8.418099f, 8.050220f,
+    7.680793f, 7.309748f, 6.937010f, 6.562504f, 6.186151f, 5.807871f, 5.427581f, 5.045195f,
+    4.660623f, 4.273775f, 3.884555f, 3.492865f, 3.098602f, 2.701661f, 2.301930f, 1.899297f,
+    1.493641f, 1.084838f, 0.672759f, 0.257269f, -0.161773f, -0.584515f, -1.011112f, -1.441724f,
+    -1.876522f, -2.315684f, -2.759397f, -3.207858f, -3.661274f, -4.119865f, -4.583861f, -5.053507f,
+    -5.529061f, -6.010798f, -6.499009f, -6.994002f, -7.496109f, -8.005679f, -8.523088f, -9.048737f,
+    -9.583057f, -10.126510f, -10.679592f, -11.242839f, -11.816830f, -12.402192f, -12.999604f, -13.609806f,
+    -14.233605f, -14.871884f, -15.525611f, -16.195852f, -16.883786f, -17.590715f, -18.318093f, -19.067540f,
+    -19.840879f, -20.640162f, -21.467716f, -22.326199f, -23.218655f, -24.148607f, -25.120157f, -26.138120f,
+    -27.208210f, -28.337275f, -29.533626f, -30.807490f, -32.171658f, -33.642435f, -35.241078f, -36.996058f,
+    -38.946808f, -41.150286f, -43.693412f, -46.719116f, -50.489324f, -55.574972f, -63.719479f,
+};
+
+/* Provisional motor NTC 100 kOhm B3950, 10 kOhm pull-up. */
+static const float motor_ntc_c[] = {
+    457.720220f, 374.221952f, 333.515398f, 307.506486f, 288.746467f, 274.238733f, 262.498632f, 252.689863f,
+    244.298083f, 236.985990f, 230.521261f, 224.737555f, 219.511972f, 214.751318f, 210.383358f, 206.351050f,
+    202.608616f, 199.118800f, 195.850901f, 192.779342f, 189.882605f, 187.142427f, 184.543184f, 182.071409f,
+    179.715426f, 177.465041f, 175.311311f, 173.246348f, 171.263160f, 169.355526f, 167.517883f, 165.745244f,
+    164.033116f, 162.377441f, 160.774542f, 159.221077f, 157.713999f, 156.250525f, 154.828105f, 153.444397f,
+    152.097247f, 150.784668f, 149.504822f, 148.256009f, 147.036653f, 145.845286f, 144.680546f, 143.541160f,
+    142.425941f, 141.333777f, 140.263630f, 139.214524f, 138.185543f, 137.175827f, 136.184565f, 135.210994f,
+    134.254394f, 133.314084f, 132.389420f, 131.479796f, 130.584632f, 129.703383f, 128.835529f, 127.980577f,
+    127.138059f, 126.307527f, 125.488556f, 124.680742f, 123.883697f, 123.097053f, 122.320457f, 121.553570f,
+    120.796072f, 120.047652f, 119.308014f, 118.576875f, 117.853961f, 117.139013f, 116.431777f, 115.732012f,
+    115.039487f, 114.353977f, 113.675267f, 113.003148f, 112.337422f, 111.677895f, 111.024380f, 110.376697f,
+    109.734672f, 109.098137f, 108.466929f, 107.840890f, 107.219867f, 106.603714f, 105.992285f, 105.385442f,
+    104.783050f, 104.184977f, 103.591097f, 103.001285f, 102.415420f, 101.833386f, 101.255067f, 100.680353f,
+    100.109136f, 99.541309f, 98.976769f, 98.415415f, 97.857149f, 97.301874f, 96.749497f, 96.199926f,
+    95.653069f, 95.108840f, 94.567150f, 94.027916f, 93.491054f, 92.956482f, 92.424120f, 91.893889f,
+    91.365712f, 90.839511f, 90.315211f, 89.792739f, 89.272021f, 88.752985f, 88.235559f, 87.719674f,
+    87.205260f, 86.692248f, 86.180569f, 85.670157f, 85.160944f, 84.652865f, 84.145853f, 83.639843f,
+    83.134770f, 82.630569f, 82.127176f, 81.624527f, 81.122558f, 80.621205f, 80.120405f, 79.620095f,
+    79.120210f, 78.620686f, 78.121462f, 77.622472f, 77.123652f, 76.624939f, 76.126268f, 75.627574f,
+    75.128792f, 74.629856f, 74.130700f, 73.631258f, 73.131461f, 72.631243f, 72.130534f, 71.629265f,
+    71.127365f, 70.624763f, 70.121387f, 69.617163f, 69.112017f, 68.605872f, 68.098653f, 67.590280f,
+    67.080673f, 66.569750f, 66.057429f, 65.543624f, 65.028249f, 64.511213f, 63.992427f, 63.471796f,
+    62.949226f, 62.424616f, 61.897868f, 61.368876f, 60.837533f, 60.303731f, 59.767354f, 59.228287f,
+    58.686407f, 58.141591f, 57.593710f, 57.042628f, 56.488208f, 55.930306f, 55.368773f, 54.803454f,
+    54.234188f, 53.660807f, 53.083137f, 52.500995f, 51.914191f, 51.322527f, 50.725794f, 50.123776f,
+    49.516245f, 48.902960f, 48.283672f, 47.658115f, 47.026013f, 46.387071f, 45.740981f, 45.087415f,
+    44.426029f, 43.756455f, 43.078305f, 42.391166f, 41.694599f, 40.988135f, 40.271275f, 39.543485f,
+    38.804190f, 38.052779f, 37.288589f, 36.510908f, 35.718970f, 34.911942f, 34.088922f, 33.248929f,
+    32.390895f, 31.513650f, 30.615913f, 29.696273f, 28.753176f, 27.784896f, 26.789518f, 25.764900f,
+    24.708644f, 23.618042f, 22.490030f, 21.321114f, 20.107288f, 18.843924f, 17.525640f, 16.146116f,
+    14.697867f, 13.171926f, 11.557422f, 9.840993f, 8.005944f, 6.031020f, 3.888549f, 1.541516f,
+    -1.061260f, -3.993580f, -7.367836f, -11.368413f, -16.332253f, -22.991148f, -33.567929f,
+};
+
+static inline float ntc_temp_c(uint16_t raw, const float *table)
+{
+    if (raw < 16u || raw > 4079u) {
+        return NAN;
+    }
+
+    const unsigned index = (raw >> 4) - 1u;
+    const float fraction = (float)(raw & 15u) * (1.0f / 16.0f);
+    const float base = table[index];
+    return base + fraction * (table[index + 1u] - base);
+}
+
+static float read_motor_temp(void)
+{
+    return ntc_temp_c(analog_adc2[1], motor_ntc_c);
+}
+
+static float read_driver_temp(void)
+{
+    return ntc_temp_c(analog_adc1[2], drv_ntc_c);
+}
+
+static bool read_pwm_state(void)
+{
+    return (ATIM1->BKDT & TIM_BKDT_MOEN) != 0u;
+}
+
+static void set_pwm_state(bool enable)
+{
+    if (!enable) {
+        TIM_EnableCtrlPwmOutputs(ATIM1, DISABLE);
+        stop_blanking();
+        if (read_pwm_state()) pwm_abort(AXIS_FAULT_PWM_STATE);
+        return;
+    }
+
+    /* 首次开桥对齐 50% 中性拍的消隐窗口，等候有界。禁止清除已锁存的 BREAK。 */
+    if (!blank.started || !(ATIM1->BKDT & TIM_BKDT_BKEN) ||
+        (ATIM1->STS & TIM_FLAG_BREAK) || (DMA1->INTSTS & DMA_INT_ERR6)) return;
+    const unsigned base = GTIM9->CNT < PWM_TICKS ? 0u : PWM_TICKS;
+    unsigned timeout = 512u;
+    while (GTIM9->CNT < base + PWM_ENABLE_TICK && --timeout) {}
+    if (!timeout || GTIM9->CNT - base >= NEUTRAL_BLANK_END - 100u ||
+        GTIM9->CCDAT5 != base + NEUTRAL_BLANK_END || GTIM9->CCDAT4 != GTIM9->CCDAT5 ||
+        (GTIM9->STS & TIM_FLAG_CC1) || (ATIM1->STS & TIM_FLAG_BREAK) ||
+        (DMA1->INTSTS & DMA_INT_ERR6)) {
+        pwm_abort(AXIS_FAULT_PWM_WINDOW);
+        return;
+    }
+    TIM_EnableCtrlPwmOutputs(ATIM1, ENABLE);
+    __DSB();
 }
 
 const axis_ops_t axis_ops = {
     .read_enc = read_enc,
-    .write_pwm = write_pwm,
+    .read_current = read_current,
+    .read_vbus = read_vbus,
+    .read_motor_temp = read_motor_temp,
+    .read_driver_temp = read_driver_temp,
+    .set_pwm_state = set_pwm_state,
+    .read_pwm_state = read_pwm_state,
+    .set_pwm = set_pwm,
+    .read_pwm_trip = read_pwm_trip,
 };
 
 static void init_adc(ADC_Module *adc, const uint8_t *slots, unsigned count)

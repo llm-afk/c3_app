@@ -37,11 +37,16 @@ typedef struct {
 /* 配置在停机时更新，指令和反馈在每拍调用前写入。 */
 extern axis_current_cfg_t axis_current_cfg;
 extern axis_current_cmd_t axis_current_cmd;
+extern axis_dq_t axis_current_voltage_v; // 本拍限幅后的 dq 电压指令 (V)，未扣除逆变器压降
+extern axis_dq_t axis_current_measured_a; // 采样坐标系下的实测电流 (A)
 extern axis_current_fb_t axis_current_fb;
 extern axis_pwm_duty_t axis_current_output;  // 三相上管占空比 [0, 1]
 
 /* 首次使用或停机重配时调用，预计算系数并清空积分和历史误差。 */
 void axis_current_loop_init(void);
+
+/* 仅变换本拍采样，不推进 PI，不更新占空比。返回采样角的正余弦。 */
+axis_sincos_t axis_current_observe(void);
 
 /* 每个控制周期调用一次，更新三相占空比。 */
 void axis_current_loop(void);

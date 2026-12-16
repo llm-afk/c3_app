@@ -1,9 +1,22 @@
 #include "axis_current_loop.h"
 
-axis_current_cfg_t axis_current_cfg;
+axis_current_cfg_t axis_current_cfg = {
+    .id_bw_hz = 400.0f,
+    .iq_bw_hz = 400.0f,
+    .resistance_ohm = 0.0458f,
+    .ld_h = 0.0000467f,
+    .lq_h = 0.0000485f,
+    .flux_wb = 0.00525f,
+    .period_s = 0.00005f,
+    .current_limit_a = 50.0f,
+    .modulation = 0.065f,
+    .pwm_delay_s = 0.0f,
+};
 axis_current_cmd_t axis_current_cmd;
 axis_current_fb_t axis_current_fb;
 axis_pwm_duty_t axis_current_output;
+axis_dq_t axis_current_voltage_v;
+axis_dq_t axis_current_measured_a;
 
 static axis_dq_t kp;
 static axis_dq_t ki_half_dt;
@@ -29,8 +42,17 @@ void axis_current_loop_init(void)
     angle_scale = cfg->pwm_delay_s / AXIS_TWO_PI_F;
 
     integral_v = (axis_dq_t){0};
+    axis_current_voltage_v = (axis_dq_t){0};
+    axis_current_measured_a = (axis_dq_t){0};
     prev_error_a = (axis_dq_t){0};
     axis_current_output = (axis_pwm_duty_t){0.5f, 0.5f, 0.5f};
+}
+
+axis_sincos_t axis_current_observe(void)
+{
+    const axis_sincos_t trig = axis_sincos(axis_current_fb.theta_e);
+    axis_current_measured_a = axis_abc_to_dq(axis_current_fb.current, trig);
+    return trig;
 }
 
 void axis_current_loop(void)
@@ -40,8 +62,8 @@ void axis_current_loop(void)
     const axis_dq_t ref_a = {axis_current_cmd.id, axis_current_cmd.iq};
 
     /* 反馈用采样时刻的角度。目标电流按矢量等比例限幅。 */
-    axis_sincos_t trig = axis_sincos(fb->theta_e);
-    const axis_dq_t current = axis_abc_to_dq(fb->current, trig);
+    axis_sincos_t trig = axis_current_observe();
+    const axis_dq_t current = axis_current_measured_a;
     const axis_dq_t target = axis_limit_dq(ref_a, cfg->current_limit_a);
     const axis_dq_t error = {target.d - current.d, target.q - current.q};
 
@@ -58,6 +80,7 @@ void axis_current_loop(void)
 
     /* 电压矢量限幅，回算差值抑制积分饱和。 */
     const axis_dq_t applied_v = axis_limit_dq(request_v, fb->vbus_v * voltage_scale);
+    axis_current_voltage_v = applied_v;
     integral_v.d += kaw.d * (applied_v.d - request_v.d);
     integral_v.q += kaw.q * (applied_v.q - request_v.q);
 

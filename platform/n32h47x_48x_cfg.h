@@ -16,6 +16,8 @@ extern volatile uint16_t analog_adc1[3], analog_adc2[2], analog_adc3[1];
 extern volatile uint16_t encoder_main_rx[4], encoder_aux_rx[4];
 
 void Peripherals_Init(void);
+/* ADC DMA 中断在快环返回后调用，消费本拍写入的 PWM 比较值。 */
+void platform_blanking_update(void);
 
 enum {
     PWM_HALF_PERIOD_TICKS = 5000

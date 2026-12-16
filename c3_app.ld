@@ -68,6 +68,8 @@ SECTIONS
         _edata = .;
     } > RAM AT> FLASH :ram
     _sidata = LOADADDR(.data);
+    __image_end = LOADADDR(.data) + SIZEOF(.data);
+    ASSERT(__image_end + 39 <= ORIGIN(FLASH) + LENGTH(FLASH), "App plus BIN trailer exceeds Flash")
 
     /* Reset_Handler clears .bss in RAM; it has no load image. */
     .bss (NOLOAD) : ALIGN(4)

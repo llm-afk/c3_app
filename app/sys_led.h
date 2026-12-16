@@ -1,5 +1,6 @@
 #ifndef SYS_LED_H
 #define SYS_LED_H
+#include <stdbool.h>
 
 typedef enum {
     SYS_LED_OFF,
@@ -11,6 +12,18 @@ typedef struct {
     void (*on)(void);
     void (*off)(void);
 } sys_led_ops_t;
+
+// 一轮按节点号慢闪，使能追加两次快闪。故障覆盖正常序列。
+static inline unsigned sys_led_step(sys_led_state_t state, unsigned id, unsigned step, bool *on)
+{
+    *on = !(step & 1u);
+    if (state == SYS_LED_ERR) return 50;
+    const unsigned slow = 2u * id;
+    const unsigned end = slow + (state == SYS_LED_ON ? 4u : 0u);
+    if (step + 1 == end) return 1200;
+    if (step + 1 == slow) return 450;
+    return step < slow ? 180 : 65;
+}
 
 /* Defined by the platform. The LED must start off. */
 extern const sys_led_ops_t sys_led_ops;

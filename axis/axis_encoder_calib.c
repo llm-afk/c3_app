@@ -1,0 +1,270 @@
+#include "axis_encoder_calib.h"
+#include "axis_misc.h"
+#include <math.h>
+
+axis_encoder_calib_cfg_t axis_encoder_calib_cfg = {
+    .period_s = 0.00005f,
+    .pole_pairs = 16,
+    .align_current_a = 20.0f,
+    .settle_s = 0.25f,
+    .scan_rad_s = 32.0f,
+    .ramp_s = 0.8f,
+};
+axis_encoder_calib_cmd_t axis_encoder_calib_cmd;
+axis_encoder_calib_fb_t axis_encoder_calib_fb;
+axis_encoder_calib_output_t axis_encoder_calib_output;
+
+enum {
+    N = 256,
+    HARMONICS = 16,
+    TERMS_PER_TICK = 4,
+    GROUPS = HARMONICS / TERMS_PER_TICK,
+    PROJECT_END = N + GROUPS * N,
+    TABLE_END = PROJECT_END + GROUPS * AXIS_ENCODER_POINTS,
+};
+
+// 扫描开始时方向未知，同时保留两种方向的误差和。工作区不写入 Flash。
+static struct {
+    int64_t sum[2][N];
+    unsigned hits[N];
+    float mean[N], dc;
+    float sine[HARMONICS], cosine[HARMONICS], value;
+    axis_encoder_table_t table;
+} lut;
+typedef struct {
+    float mean, sin2, cos2;
+} fit_t;
+static struct {
+    enum { RAMP, ALIGN, FORWARD, HOLD, BACKWARD, RETURN } phase;
+    unsigned tick, ramp, settle, sweep, count;
+    uint16_t origin, start, sample[N], ref[N];
+    int sign, sum;
+    fit_t fit[2];
+} scan;
+
+static int delta(uint16_t a, uint16_t b)
+{
+    return (int)(uint16_t)(a - b + 32768) - 32768;
+}
+
+void axis_encoder_calib_init(void)
+{
+    scan.phase = RAMP;
+    scan.tick = scan.count = 0;
+    scan.sign = 0;
+    scan.fit[0] = scan.fit[1] = (fit_t){0};
+    axis_encoder_calib_output = (axis_encoder_calib_output_t){0};
+}
+
+static unsigned duration_ms(const axis_encoder_calib_cfg_t *c)
+{
+    if (!(c->scan_rad_s > 0 && c->settle_s > 0 && c->ramp_s > 0)) return 0;
+    // 由轨迹计算完成时间，100 ms 余量用于预装、关桥和取整。
+    float ms = 1000.f * (c->ramp_s + 3 * c->settle_s + 2 * AXIS_TWO_PI_F * c->pole_pairs / c->scan_rad_s);
+    return ms > 0 && ms < 214748000.f ? (unsigned)ms + 100u : 0;
+}
+
+unsigned axis_encoder_calib_timeout_ms(void)
+{
+    return duration_ms(&axis_encoder_calib_cfg);
+}
+
+bool axis_encoder_calib_valid(const axis_encoder_calib_cfg_t *c)
+{
+    if (!(c->period_s > 0 && c->scan_rad_s > 0 && c->pole_pairs >= 3 &&
+          c->align_current_a > 0 && isfinite(c->align_current_a))) return false;
+
+    const float ramp = c->ramp_s / c->period_s;
+    const float settle = c->settle_s / c->period_s;
+    const float sweep = AXIS_TWO_PI_F * c->pole_pairs / (c->scan_rad_s * c->period_s);
+    return ramp >= 2 && ramp < 4294967296.f && settle >= TABLE_END && settle < 4294967296.f &&
+           sweep >= 64.0f * c->pole_pairs && sweep >= 4 * N && sweep < 4294967296.f && duration_ms(c);
+}
+
+static void fail(axis_encoder_calib_error_t error)
+{
+    axis_encoder_calib_output = (axis_encoder_calib_output_t){
+        .state = AXIS_ENCODER_CALIB_FAILED,
+        .error = error,
+    };
+}
+
+// 每个静置周期分摊计算，一拍处理一个等间隔机械角样本。
+static void accumulate(fit_t *f, unsigned i)
+{
+    const uint16_t ref = scan.ref[i];
+    const int error = delta(scan.sign * (scan.sample[i] - scan.start), ref);
+    const axis_sincos_t sc = axis_sincos((uint16_t)(2 * (scan.sign * scan.start + ref)));
+    f->mean += error * (1.0f / N);
+    f->sin2 += error * (2.0f / N) * sc.sin;
+    f->cos2 += error * (2.0f / N) * sc.cos;
+}
+
+// 以给定机械角分箱，正反扫在同一角度区间内合并，抵消方向性跟随偏差。
+static void collect(uint16_t raw, int ref)
+{
+    const unsigned i = (uint16_t)ref >> 8;
+    const int d = raw - scan.start;
+    lut.sum[0][i] += delta(d, ref);
+    lut.sum[1][i] += delta(-d, ref);
+    lut.hits[i]++;
+}
+
+// 反扫后的静置期分摊傅里叶投影与重建，每拍最多四项。只生成最终 64 个节点。
+static bool build_table(unsigned k)
+{
+    if (k <= N) {
+        unsigned i = k - 1;
+        if (i == 0) {
+            lut.dc = 0;
+            lut.table.origin = (uint16_t)(scan.sign * scan.start + 128);
+            lut.table.length = 0;
+        }
+        if (!lut.hits[i]) return false;
+        lut.mean[i] = (float)lut.sum[scan.sign < 0][i] / lut.hits[i];
+        lut.dc += lut.mean[i] / N;
+        return true;
+    }
+    const bool project = k <= PROJECT_END;
+    const unsigned step = k - 1 - (project ? N : PROJECT_END);
+    const unsigned i = step / GROUPS;
+    const unsigned first = (step % GROUPS) * TERMS_PER_TICK;
+    const unsigned angle = lut.table.origin + i * (project ? 256u : 1024u);
+    if (!project && !first) lut.value = 0;
+    for (unsigned h = first; h < first + TERMS_PER_TICK; h++) {
+        const axis_sincos_t v = axis_sincos((uint16_t)(angle * (h + 1)));
+        if (project) {
+            if (!i) lut.sine[h] = lut.cosine[h] = 0;
+            const float e = (lut.mean[i] - lut.dc) * (2.0f / N);
+            lut.sine[h] += v.sin * e;
+            lut.cosine[h] += v.cos * e;
+        } else {
+            lut.value += lut.sine[h] * v.sin + lut.cosine[h] * v.cos;
+        }
+    }
+    if (!project && first + TERMS_PER_TICK == HARMONICS) {
+        const float q = lut.value * 64.0f;
+        if (!(fabsf(q) < 32767.0f)) return false;
+        lut.table.error_q6[i] = (int16_t)(q + (q >= 0 ? .5f : -.5f));
+        if (k == TABLE_END) {
+            lut.table.length = AXIS_ENCODER_POINTS;
+            return axis_encoder_table_valid(&lut.table, axis_encoder_calib_cfg.pole_pairs);
+        }
+    }
+    return true;
+}
+
+static void finish(void)
+{
+    const fit_t a = scan.fit[0], b = scan.fit[1];
+    float s = (a.sin2 + b.sin2) * .5f, c = (a.cos2 + b.cos2) * .5f;
+    float ds = a.sin2 - b.sin2, dc = a.cos2 - b.cos2;
+    // 拒绝正反扫差异超过 0.2 机械度，或修正量超过 15 电角度。
+    const float limit = 65536.0f / (24 * axis_encoder_calib_cfg.pole_pairs);
+    if (ds * ds + dc * dc > 36.41f * 36.41f || s * s + c * c > limit * limit) {
+        fail(AXIS_CALIB_FIT_ERROR);
+        return;
+    }
+    const float offset = (a.mean + b.mean) * .5f;
+    const int zero = scan.sign * scan.start + (int)(offset + (offset >= 0 ? .5f : -.5f));
+    axis_encoder_calib_output = (axis_encoder_calib_output_t){
+        .state = AXIS_ENCODER_CALIB_DONE,
+        .result =
+            {
+                .pri_reverse = scan.sign < 0,
+                .electrical_zero = (uint16_t)zero,
+                .sin2_counts = s,
+                .cos2_counts = c,
+                .table = lut.table,
+            },
+    };
+}
+
+void axis_encoder_calib_loop(void)
+{
+    const axis_encoder_calib_cfg_t *c = &axis_encoder_calib_cfg;
+    axis_encoder_calib_output_t *out = &axis_encoder_calib_output;
+    if (!axis_encoder_calib_cmd.run) {
+        axis_encoder_calib_init();
+        return;
+    }
+    if (out->state == AXIS_ENCODER_CALIB_IDLE) {
+        if (!axis_encoder_calib_valid(c)) {
+            fail(AXIS_CALIB_BAD_CONFIG);
+            return;
+        }
+        scan.settle = (unsigned)(c->settle_s / c->period_s);
+        scan.ramp = (unsigned)(c->ramp_s / c->period_s);
+        scan.sweep = (unsigned)(AXIS_TWO_PI_F * c->pole_pairs / (c->scan_rad_s * c->period_s));
+        out->state = AXIS_ENCODER_CALIB_RUNNING;
+    }
+    if (out->state != AXIS_ENCODER_CALIB_RUNNING) return;
+    if (!axis_encoder_calib_fb.pri_valid) {
+        fail(AXIS_CALIB_BAD_FRAME);
+        return;
+    }
+    const uint16_t raw = axis_encoder_calib_fb.pri_raw;
+    const float pitch = 65536.0f / c->pole_pairs;
+    const unsigned k = ++scan.tick;
+    out->id = c->align_current_a;
+    out->theta_e = 0;
+    out->omega_e_rad_s = 0;
+    if (scan.phase == FORWARD || scan.phase == BACKWARD) {
+        const int dir = scan.phase == FORWARD ? 1 : -1;
+        const float turn = (float)k / scan.sweep;
+        const int ref = dir * (int)(turn * 65536.f + .5f);
+        out->theta_e = axis_advance_angle(0, dir * turn * c->pole_pairs);
+        out->omega_e_rad_s = dir * c->scan_rad_s;
+        collect(raw, ref);
+        if (!scan.sign && ref >= .5f * pitch) {
+            int d = delta(raw, scan.start);
+            scan.sign = d < 0 ? -1 : 1;
+        }
+        if (scan.sign && fabsf((float)delta(scan.sign * (raw - scan.start), ref)) > .30f * pitch) {
+            fail(AXIS_CALIB_TRAVEL_ERROR);
+            return;
+        }
+        if (scan.count < N && turn * (2 * N) >= 2 * scan.count + 1) {
+            scan.ref[scan.count] = (uint16_t)ref;
+            scan.sample[scan.count++] = raw;
+        }
+        if (k < scan.sweep) return;
+        scan.phase = dir > 0 ? HOLD : RETURN;
+    } else {
+        // 连续 S 曲线，起止斜率均为零，达到目标后再计静置时间。
+        if (scan.phase == RAMP) {
+            const float t = (float)k / scan.ramp;
+            out->id *= t * t * (3.f - 2.f * t);
+            if (k == scan.ramp) {
+                scan.phase = ALIGN;
+                scan.tick = 0;
+            }
+            return;
+        }
+        if (scan.phase == ALIGN && k <= N) {
+            lut.sum[0][k - 1] = lut.sum[1][k - 1] = 0;
+            lut.hits[k - 1] = 0;
+        }
+        if (scan.phase == RETURN && k <= TABLE_END && !build_table(k)) {
+            fail(AXIS_CALIB_FIT_ERROR);
+            return;
+        }
+        if (scan.phase != ALIGN && k <= N) accumulate(&scan.fit[scan.phase == RETURN], k - 1);
+        if (k == scan.settle - N + 1) {
+            scan.origin = raw;
+            scan.sum = 0;
+        }
+        if (k > scan.settle - N) scan.sum += delta(raw, scan.origin);
+        if (k < scan.settle) return;
+        const uint16_t mean = (uint16_t)(scan.origin + scan.sum / N);
+        if (scan.phase == ALIGN) {
+            scan.start = mean;
+            scan.phase = FORWARD;
+        } else if (fabsf((float)delta(mean, scan.start)) > .10f * pitch) {
+            fail(AXIS_CALIB_RETURN_ERROR);
+            return;
+        } else if (scan.phase == HOLD) scan.phase = BACKWARD;
+        else finish();
+    }
+    scan.count = scan.tick = 0;
+}
