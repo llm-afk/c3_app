@@ -29,11 +29,9 @@ static void pack_motion(uint8_t *data, const axis_fb_t *fb)
 {
     const float motion[] = {fb->position_rad, fb->speed_rad_s, fb->output_torque_nm};
     const int16_t temps[] = {can_temperature(fb->motor_c), can_temperature(fb->driver_c)};
-    const uint16_t fault = fb->fault;
 
     memcpy(data, motion, sizeof motion);
     memcpy(data + 12, temps, sizeof temps);
-    memcpy(data + 16, &fault, sizeof fault);
 }
 
 bool host_pdo_exchange(com_can_frame_t *frame, uint16_t node)
@@ -51,9 +49,9 @@ bool host_pdo_exchange(com_can_frame_t *frame, uint16_t node)
     const axis_fb_t motor = axis_fb;
     taskEXIT_CRITICAL();
 
-    memset(frame->data, 0, 20);
+    // 临时协议按 MC 错误字为零的格式回复，省略扩展字段。
     pack_motion(frame->data, &motor);
     frame->can_id = MSG_ID_TPDO_5 + node;
-    frame->dlc = canfd_len_to_dlc(motor.fault_latched ? 20 : 16);
+    frame->dlc = canfd_len_to_dlc(16);
     return true;
 }

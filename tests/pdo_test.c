@@ -81,22 +81,17 @@ API void sim_init(void)
 
 API int sim_frame(uint16_t id, const uint8_t *bytes, unsigned n, uint8_t *reply)
 {
-    if (id==0x601 && (n==8 || n==64) && (bytes[1] | (bytes[2]<<8))==UPDATE_INDEX) {
-        com_can_frame_t f={.can_id=id,.dlc=canfd_len_to_dlc(n)};
-        memcpy(f.data,bytes,n);
-        if (!update_sdo_receive(&f,busy)) {
-            sim_step(2);
-            CHECK(update_sdo_result(&f));
+    if (id==0x601 && n==8) {
+        memcpy(reply,bytes,4);
+        memset(reply+4,0,4);
+        reply[0]=CS_ERR;
+        if (!bytes[3] && bytes[1]==2 && bytes[2]==0x20) {
+            if (bytes[0]==CS_R) reply[0]=OD_read(OD_CONTROL,reply+4);
+            if (bytes[0]==CS_W_2) {
+                memcpy(reply+4,bytes+4,4);
+                reply[0]=od_write(OD_CONTROL,reply+4,2);
+            }
         }
-        memcpy(reply,f.data,8);
-        return 8;
-    }
-    if (id==0x601 && n==8 && !bytes[3]) {
-        memcpy(reply,bytes,8);
-        const uint16_t idx = bytes[1] | (bytes[2]<<8);
-        reply[0] = bytes[0]==CS_R ? OD_read(idx,reply+4) :
-                   bytes[0]==CS_W_1 || bytes[0]==CS_W_2 || bytes[0]==CS_W_4 ?
-                   od_write(idx,reply+4,bytes[0]==CS_W_1 ? 1 : bytes[0]==CS_W_2 ? 2 : 4) : CS_ERR;
         if (reply[0]==CS_W_ACK) sim_step(2);
         return 8;
     }
@@ -114,12 +109,15 @@ API int sim_frame(uint16_t id, const uint8_t *bytes, unsigned n, uint8_t *reply)
 static uint8_t data[20], reply[64];
 static void send_action(uint16_t action)
 {
-    if (action) {
+    if (action && action!=SYS_ENABLE && action!=SYS_DISABLE) {
+        CHECK(sys_request(action)); // 任务和清错仅由系统层测试触发
+        sim_step(2);
+    } else if (action) {
         uint8_t command[8]={CS_W_2,2,0x20,0,action};
         CHECK(sim_frame(0x601,command,8,reply)==8 && reply[0]==CS_W_ACK);
     }
     sim_step(10);
-    CHECK(sim_frame(0x101,data,16,reply)==(axis_fb.fault_latched ? 20 : 16));
+    CHECK(sim_frame(0x101,data,16,reply)==16);
 }
 
 static void check_dictionary(void)
@@ -146,7 +144,7 @@ static void check_dictionary(void)
         if (!(e->attribute & ATTR_W)) CHECK(od_write(e->index,bytes,e->datasize)==CS_ERR);
         CHECK(od_write(e->index,bytes,e->datasize==1 ? 2 : 1)==CS_ERR);
     }
-    CHECK(configs==45 && sys_field_count==47);
+    CHECK(configs==47 && sys_field_count==49);
     for (size_t i=0; i<sys_field_count; ++i) {
         const sys_field_t *f=&sys_fields[i];
         for (size_t j=0; j<i; ++j) {
@@ -250,7 +248,7 @@ int main(void)
     CHECK(axis_current_cfg.current_limit_a==limit && axis_current_cfg.resistance_ohm==r);
     CHECK(axis_current_cfg.ld_h==identified.ld_h && axis_current_cfg.lq_h==identified.lq_h);
     CHECK(axis_current_cfg.flux_wb==identified.flux_wb);
-    CHECK(axis_fb.kt_nm_a==3.15f);
+    CHECK(axis_fb.kt_nm_a==1.0f);
     CHECK(OD_read(0x2300,apply)==CS_R_ACK_4 && !memcmp(apply,&r,4));
     CHECK(od_write(0x2300,apply,4)==CS_W_ACK);
     sim_step(10);
@@ -274,7 +272,7 @@ int main(void)
     CHECK(!sys_request(SYS_ENABLE) && !sys_request(SYS_CALIBRATE) && !sys_request(SYS_CLEAR));
     CHECK(!sys_save_request() && !sys_update_permitted());
     CHECK((test_word() & 8u) && sys_fb.phase==SYS_FAULT);
-    CHECK(sim_frame(0x101,data,16,reply)==20 && reply[16]==AXIS_FAULT_ENCODER && !reply[18] && !reply[19]);
+    CHECK(sim_frame(0x101,data,16,reply)==16);
     CHECK(OD_read(0x2504,apply)==CS_R_ACK_4 && apply[0]==AXIS_FAULT_BIT(AXIS_FAULT_ENCODER));
     bad_encoder=false;
     send_action(0);
@@ -326,7 +324,7 @@ int main(void)
     CHECK(enabled);
     driver_delta=axis_protection_cfg.driver_trip_c-temp;
     send_action(0);
-    CHECK(!enabled && reply[16]==AXIS_FAULT_TEMPERATURE);
+    CHECK(!enabled && axis_fb.fault==AXIS_FAULT_TEMPERATURE);
     CHECK(axis_fb.motor_c==temp && axis_fb.driver_c==axis_protection_cfg.driver_trip_c);
     driver_delta-=axis_protection_cfg.hysteresis_c;
     sim_step(150);
@@ -338,7 +336,7 @@ int main(void)
     CHECK(enabled);
     bias=axis_current_cfg.current_limit_a+10;
     send_action(0);
-    CHECK(!enabled && reply[16]==AXIS_FAULT_CURRENT);
+    CHECK(!enabled && axis_fb.fault==AXIS_FAULT_CURRENT);
     bias=.25f;
     sim_step(150);
     CHECK(axis_fb.fault_latched && !sys_request(SYS_ENABLE));
@@ -346,7 +344,7 @@ int main(void)
     CHECK(axis_fb.state==AXIS_INIT && !enabled);
     sim_step(150);
     CHECK(axis_idle(&axis_fb) && !enabled);
-    puts("PASS driver-only hysteresis, disabled recovery and latched overcurrent cleared via SDO");
+    puts("PASS driver-only hysteresis, disabled recovery and latched overcurrent cleared internally");
 
     for (unsigned id=1;id<=127;++id) {
         for (unsigned i=0;i<id*2+4;++i) {

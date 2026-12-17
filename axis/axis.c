@@ -215,7 +215,7 @@ static bool valid_mit(const axis_mit_cmd_t *m)
 static axis_fault_t check_inputs(const axis_cmd_t *cmd)
 {
     if (fb.state == AXIS_MIT && !valid_mit(&cmd->mit)) return AXIS_FAULT_COMMAND;
-    if (!axis_encoder_fb.pri_valid || ((bridge != ON && fb.state != AXIS_ENCODER_CALIB) &&
+    if (!axis_encoder_fb.pri_valid || (((bridge != ON && fb.state != AXIS_ENCODER_CALIB) || axis_encoder_paired(&axis_encoder_cfg.table)) &&
         !axis_encoder_fb.sec_valid)) return AXIS_FAULT_ENCODER;
     const axis_fault_t fault = check_environment();
     if (fault) return fault;
@@ -286,6 +286,7 @@ static void calibrate(void)
 {
     axis_encoder_calib_fb = (axis_encoder_calib_fb_t){
         .pri_raw = axis_encoder_fb.pri_raw, .pri_valid = axis_encoder_fb.pri_valid,
+        .sec_raw = axis_encoder_fb.sec_raw, .sec_valid = axis_encoder_fb.sec_valid,
     };
     axis_encoder_calib_loop();
     const axis_encoder_calib_output_t *out = &axis_encoder_calib_output;

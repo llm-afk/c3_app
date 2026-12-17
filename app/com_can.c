@@ -1,4 +1,3 @@
-#include "update_sdo.h"
 #include <stdatomic.h>
 #include "com_can.h"
 #include "sys_control.h"
@@ -16,10 +15,6 @@ uint16_t com_can_node(void)
 QueueHandle_t com_can_rx_queue;
 static StaticQueue_t rx_queue_control;
 static uint8_t rx_queue_storage[RX_QUEUE_DEPTH * sizeof(com_can_frame_t)];
-
-// 每次参数写只有一个应答，主任务确认落盘后发送。等待期间继续收发 PDO。
-static com_can_frame_t pending_write;
-static bool awaiting_save, awaiting_update;
 
 static void send_reply(com_can_frame_t *frame)
 {
@@ -42,51 +37,21 @@ static bool lost_frames(void)
     return true;
 }
 
+// 临时 MC 接口只开放 0x2002。内部参数表和升级接收器不对 CAN 开放。
 static void handle_sdo(com_can_frame_t *frame, uint16_t node)
 {
-    if (get_node_id(frame->can_id) != node || (frame->dlc != 8u && frame->dlc != 15u)) return;
+    if (frame->can_id != MSG_ID_SDO_CLI + node || frame->dlc != 8u) return;
 
-    const uint16_t index = frame->data[1] | ((uint16_t)frame->data[2] << 8);
-    frame->can_id = MSG_ID_SDO_SRV | node;
-    if (index == UPDATE_INDEX) {
-        if (update_sdo_receive(frame, awaiting_save || awaiting_update)) {
-            send_reply(frame);
-        } else {
-            pending_write = *frame;
-            awaiting_update = true;
-        }
-        return;
+    uint8_t *d = frame->data;
+    const uint16_t index = d[1] | ((uint16_t)d[2] << 8);
+    uint8_t cs = CS_ERR;
+    if (index == OD_CONTROL && !d[3]) {
+        if (d[0] == CS_R) cs = OD_read(index, d + 4);
+        else if (d[0] == CS_W_2) cs = od_write(index, d + 4, 2);
     }
-    if (frame->dlc != 8u) return;
-    uint8_t *data = &frame->data[4];
-    uint8_t cs = frame->data[3] == 0 ? frame->data[0] : CS_ERR;
-    const bool write = cs != CS_R && OD_wait_save(index);
-    if (write && (awaiting_save || awaiting_update)) cs = CS_ERR;
-
-    switch (cs)
-    {
-        case CS_R:
-            frame->data[0] = OD_read(index, data);
-            break;
-        case CS_W_1:
-        case CS_W_4:
-            frame->data[0] = od_write(index, data, cs == CS_W_1 ? 1u : 4u);
-            break;
-        case CS_W_2:
-            frame->data[0] = od_write(index, data, 2u);
-            break;
-        default:
-            frame->data[0] = CS_ERR;
-            memset(data, 0, 4u);
-            break;
-    }
-
-    if (write && frame->data[0] == CS_W_ACK) {
-        pending_write = *frame;
-        awaiting_save = true;
-        return;
-    }
-
+    if (cs == CS_ERR) memset(d + 4, 0, 4);
+    d[0] = cs;
+    frame->can_id = MSG_ID_SDO_SRV + node;
     send_reply(frame);
 }
 
@@ -122,21 +87,7 @@ void com_can_task(void *argument)
     com_can_frame_t frame;
     while (1)
     {
-        if (awaiting_save) {
-            const unsigned op = sys_fb.op[OP_SAVE];
-            if (op != OP_RUNNING) {
-                pending_write.data[0] = op == OP_SUCCESS ? CS_W_ACK : CS_ERR;
-                send_reply(&pending_write);
-                awaiting_save = false;
-            }
-        }
-
-        if (awaiting_update && update_sdo_result(&pending_write)) {
-            send_reply(&pending_write);
-            awaiting_update = false;
-        }
-        const TickType_t wait = awaiting_save || awaiting_update ? 1u : portMAX_DELAY;
-        if (xQueueReceive(com_can_rx_queue, &frame, wait) == pdPASS) {
+        if (xQueueReceive(com_can_rx_queue, &frame, portMAX_DELAY) == pdPASS) {
             if (lost_frames()) continue;
             parse_frame(&frame, active_node);
         }

@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "axis_misc.h"
 
 enum { AXIS_ENCODER_POINTS = 64 };
 
@@ -10,16 +11,37 @@ typedef struct {
     uint16_t length;  // 0 沿用二阶公式，64 启用整圈表
     uint16_t origin;  // 第一个节点对应的方向对齐机械角
     int16_t error_q6[AXIS_ENCODER_POINTS]; // 每单位为 1/64 编码器码
+    // 方向对齐的主角与副原码的和、差，各自的 sin/cos 系数，随主表一起提交。
+    int16_t pair_q6[4];
 } axis_encoder_table_t;
+
+static inline bool axis_encoder_paired(const axis_encoder_table_t *t)
+{
+    return t->pair_q6[0] || t->pair_q6[1] || t->pair_q6[2] || t->pair_q6[3];
+}
+
+static inline void axis_encoder_basis(uint16_t pri, uint16_t sec, float x[4])
+{
+    const axis_sincos_t sum = axis_sincos((uint16_t)(pri + sec));
+    const axis_sincos_t diff = axis_sincos((uint16_t)(pri - sec));
+    x[0] = sum.sin; x[1] = sum.cos;
+    x[2] = diff.sin; x[3] = diff.cos;
+}
 
 static inline bool axis_encoder_table_valid(const axis_encoder_table_t *table, uint16_t poles)
 {
-    if (!table->length) return true;
+    if (!table->length) return !axis_encoder_paired(table);
+    unsigned margin = 0;
+    for (unsigned j = 0; j < 4; j++) {
+        const int v = table->pair_q6[j];
+        margin += (unsigned)(v < 0 ? -v : v);
+    }
+    if (margin > 233016u / (poles ? poles : 1u)) return false;
     if (table->length != AXIS_ENCODER_POINTS) return false;
     for (unsigned i = 0; i < AXIS_ENCODER_POINTS; i++) {
         const int v = table->error_q6[i];
         // 与制表上限一致，最大 20 电角度。
-        if ((unsigned)(v < 0 ? -v : v) * poles > 233016u) return false;
+        if (((unsigned)(v < 0 ? -v : v) + margin) * poles > 233016u) return false;
     }
     return true;
 }

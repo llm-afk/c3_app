@@ -25,7 +25,14 @@ int main(int argc,char **argv)
         uint8_t data[64],reply[64];
         CHECK(n==8 || n==64);
         CHECK(fread(data,1,n,stdin)==(size_t)n);
-        CHECK(sim_frame(0x601,data,n,reply)==8);
+        // 单独验证保留的升级接收器，临时 CAN 协议未开放此入口。
+        com_can_frame_t frame = {.can_id=0x581, .dlc=canfd_len_to_dlc(n)};
+        memcpy(frame.data,data,n);
+        if (!update_sdo_receive(&frame,busy)) {
+            sim_step(2);
+            CHECK(update_sdo_result(&frame));
+        }
+        memcpy(reply,frame.data,8);
         CHECK(fwrite(reply,1,8,stdout)==8 && !fflush(stdout));
         sim_step(10);
         CHECK(!enabled && !starts && axis_fb.state==AXIS_IDLE);

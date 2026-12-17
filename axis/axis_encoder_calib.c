@@ -1,5 +1,6 @@
 #include "axis_encoder_calib.h"
 #include "axis_misc.h"
+#include "axis_encoder_pair.h"
 #include <math.h>
 
 axis_encoder_calib_cfg_t axis_encoder_calib_cfg = {
@@ -15,7 +16,7 @@ axis_encoder_calib_fb_t axis_encoder_calib_fb;
 axis_encoder_calib_output_t axis_encoder_calib_output;
 
 enum {
-    N = 256,
+    N = PAIR_BINS,
     HARMONICS = 16,
     TERMS_PER_TICK = 4,
     GROUPS = HARMONICS / TERMS_PER_TICK,
@@ -36,7 +37,7 @@ typedef struct {
 } fit_t;
 static struct {
     enum { RAMP, ALIGN, FORWARD, HOLD, BACKWARD, RETURN } phase;
-    unsigned tick, ramp, settle, sweep, count;
+    unsigned tick, ramp, settle, sweep, count, revolution;
     uint16_t origin, start, sample[N], ref[N];
     int sign, sum;
     fit_t fit[2];
@@ -50,7 +51,7 @@ static int delta(uint16_t a, uint16_t b)
 void axis_encoder_calib_init(void)
 {
     scan.phase = RAMP;
-    scan.tick = scan.count = 0;
+    scan.tick = scan.count = scan.revolution = 0;
     scan.sign = 0;
     scan.fit[0] = scan.fit[1] = (fit_t){0};
     axis_encoder_calib_output = (axis_encoder_calib_output_t){0};
@@ -59,8 +60,11 @@ void axis_encoder_calib_init(void)
 static unsigned duration_ms(const axis_encoder_calib_cfg_t *c)
 {
     if (!(c->scan_rad_s > 0 && c->settle_s > 0 && c->ramp_s > 0)) return 0;
+    if (c->pair_turns && (c->pair_turns < 3 || c->pair_turns > PAIR_MAX_TURNS)) return 0;
+    if (c->skip_order && (c->skip_order < 3 || c->skip_order > HARMONICS)) return 0;
+    const int turns = c->pair_turns ? c->pair_turns : 1;
     // 由轨迹计算完成时间，100 ms 余量用于预装、关桥和取整。
-    float ms = 1000.f * (c->ramp_s + 3 * c->settle_s + 2 * AXIS_TWO_PI_F * c->pole_pairs / c->scan_rad_s);
+    float ms = 1000.f * (c->ramp_s + 3 * c->settle_s + 2 * turns * AXIS_TWO_PI_F * c->pole_pairs / c->scan_rad_s);
     return ms > 0 && ms < 214748000.f ? (unsigned)ms + 100u : 0;
 }
 
@@ -77,7 +81,8 @@ bool axis_encoder_calib_valid(const axis_encoder_calib_cfg_t *c)
     const float ramp = c->ramp_s / c->period_s;
     const float settle = c->settle_s / c->period_s;
     const float sweep = AXIS_TWO_PI_F * c->pole_pairs / (c->scan_rad_s * c->period_s);
-    return ramp >= 2 && ramp < 4294967296.f && settle >= TABLE_END && settle < 4294967296.f &&
+    const unsigned fit = c->pair_turns ? c->pair_turns * N + PAIR_SOLVE_TICKS + 1 : 0;
+    return ramp >= 2 && ramp < 4294967296.f && settle >= TABLE_END + fit && settle < 4294967296.f &&
            sweep >= 64.0f * c->pole_pairs && sweep >= 4 * N && sweep < 4294967296.f && duration_ms(c);
 }
 
@@ -120,8 +125,12 @@ static bool build_table(unsigned k)
             lut.table.origin = (uint16_t)(scan.sign * scan.start + 128);
             lut.table.length = 0;
         }
-        if (!lut.hits[i]) return false;
-        lut.mean[i] = (float)lut.sum[scan.sign < 0][i] / lut.hits[i];
+        if (axis_encoder_calib_cfg.pair_turns) {
+            lut.mean[i] = axis_pair_residual(i, lut.table.pair_q6);
+        } else {
+            if (!lut.hits[i]) return false;
+            lut.mean[i] = (float)lut.sum[scan.sign < 0][i] / lut.hits[i];
+        }
         lut.dc += lut.mean[i] / N;
         return true;
     }
@@ -132,6 +141,8 @@ static bool build_table(unsigned k)
     const unsigned angle = lut.table.origin + i * (project ? 256u : 1024u);
     if (!project && !first) lut.value = 0;
     for (unsigned h = first; h < first + TERMS_PER_TICK; h++) {
+        // 电流相关项不固化到静态主表。保留直流零点、二阶校验和双角系数。
+        if (h + 1 == axis_encoder_calib_cfg.skip_order) continue;
         const axis_sincos_t v = axis_sincos((uint16_t)(angle * (h + 1)));
         if (project) {
             if (!i) lut.sine[h] = lut.cosine[h] = 0;
@@ -159,13 +170,18 @@ static void finish(void)
     const fit_t a = scan.fit[0], b = scan.fit[1];
     float s = (a.sin2 + b.sin2) * .5f, c = (a.cos2 + b.cos2) * .5f;
     float ds = a.sin2 - b.sin2, dc = a.cos2 - b.cos2;
+    if (axis_encoder_calib_cfg.pair_turns) {
+        s = lut.sine[1];
+        c = lut.cosine[1];
+    }
     // 拒绝正反扫差异超过 0.2 机械度，或修正量超过 15 电角度。
     const float limit = 65536.0f / (24 * axis_encoder_calib_cfg.pole_pairs);
     if (ds * ds + dc * dc > 36.41f * 36.41f || s * s + c * c > limit * limit) {
         fail(AXIS_CALIB_FIT_ERROR);
         return;
     }
-    const float offset = (a.mean + b.mean) * .5f;
+    const bool paired = axis_encoder_calib_cfg.pair_turns != 0;
+    const float offset = paired ? lut.dc : (a.mean + b.mean) * .5f;
     const int zero = scan.sign * scan.start + (int)(offset + (offset >= 0 ? .5f : -.5f));
     axis_encoder_calib_output = (axis_encoder_calib_output_t){
         .state = AXIS_ENCODER_CALIB_DONE,
@@ -193,13 +209,14 @@ void axis_encoder_calib_loop(void)
             fail(AXIS_CALIB_BAD_CONFIG);
             return;
         }
+        for (unsigned j=0; j<4; j++) lut.table.pair_q6[j] = 0;
         scan.settle = (unsigned)(c->settle_s / c->period_s);
         scan.ramp = (unsigned)(c->ramp_s / c->period_s);
         scan.sweep = (unsigned)(AXIS_TWO_PI_F * c->pole_pairs / (c->scan_rad_s * c->period_s));
         out->state = AXIS_ENCODER_CALIB_RUNNING;
     }
     if (out->state != AXIS_ENCODER_CALIB_RUNNING) return;
-    if (!axis_encoder_calib_fb.pri_valid) {
+    if (!axis_encoder_calib_fb.pri_valid || (c->pair_turns && !axis_encoder_calib_fb.sec_valid)) {
         fail(AXIS_CALIB_BAD_FRAME);
         return;
     }
@@ -215,7 +232,7 @@ void axis_encoder_calib_loop(void)
         const int ref = dir * (int)(turn * 65536.f + .5f);
         out->theta_e = axis_advance_angle(0, dir * turn * c->pole_pairs);
         out->omega_e_rad_s = dir * c->scan_rad_s;
-        collect(raw, ref);
+        if (!c->pair_turns) collect(raw, ref);
         if (!scan.sign && ref >= .5f * pitch) {
             int d = delta(raw, scan.start);
             scan.sign = d < 0 ? -1 : 1;
@@ -225,10 +242,25 @@ void axis_encoder_calib_loop(void)
             return;
         }
         if (scan.count < N && turn * (2 * N) >= 2 * scan.count + 1) {
-            scan.ref[scan.count] = (uint16_t)ref;
-            scan.sample[scan.count++] = raw;
+            if (c->pair_turns) {
+                const unsigned bin = dir > 0 ? scan.count : N - 1 - scan.count;
+                axis_pair_sample(scan.revolution, bin, raw, axis_encoder_calib_fb.sec_raw, (uint16_t)ref);
+            } else {
+                scan.ref[scan.count] = (uint16_t)ref;
+                scan.sample[scan.count] = raw;
+            }
+            scan.count++;
         }
         if (k < scan.sweep) return;
+        if (scan.count != N) {
+            fail(AXIS_CALIB_FIT_ERROR);
+            return;
+        }
+        if (++scan.revolution < c->pair_turns) {
+            scan.count = scan.tick = 0;
+            return;
+        }
+        scan.revolution = 0;
         scan.phase = dir > 0 ? HOLD : RETURN;
     } else {
         // 连续 S 曲线，起止斜率均为零，达到目标后再计静置时间。
@@ -245,11 +277,25 @@ void axis_encoder_calib_loop(void)
             lut.sum[0][k - 1] = lut.sum[1][k - 1] = 0;
             lut.hits[k - 1] = 0;
         }
-        if (scan.phase == RETURN && k <= TABLE_END && !build_table(k)) {
+        unsigned table_tick = k;
+        if (scan.phase != ALIGN && c->pair_turns) {
+            const unsigned work = c->pair_turns * N + PAIR_SOLVE_TICKS;
+            if (k <= work) {
+                if (!axis_pair_step(k - 1, c->pair_turns, scan.sign, scan.start, scan.phase == RETURN))
+                    fail(AXIS_CALIB_FIT_ERROR);
+                return;
+            }
+            if (k == work + 1) {
+                if (scan.phase == RETURN && !axis_pair_result(lut.table.pair_q6)) fail(AXIS_CALIB_FIT_ERROR);
+                return;
+            }
+            table_tick -= work + 1;
+        }
+        if (scan.phase == RETURN && table_tick <= TABLE_END && !build_table(table_tick)) {
             fail(AXIS_CALIB_FIT_ERROR);
             return;
         }
-        if (scan.phase != ALIGN && k <= N) accumulate(&scan.fit[scan.phase == RETURN], k - 1);
+        if (!c->pair_turns && scan.phase != ALIGN && k <= N) accumulate(&scan.fit[scan.phase == RETURN], k - 1);
         if (k == scan.settle - N + 1) {
             scan.origin = raw;
             scan.sum = 0;

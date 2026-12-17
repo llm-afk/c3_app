@@ -3,7 +3,7 @@
 #include <math.h>
 
 axis_mit_cfg_t axis_mit_cfg = {
-    .torque_limit_nm = 157.5f, // 3.15 N·m/A × 50 A，最终仍受电流上限约束
+    .torque_limit_nm = 157.5f, // 独立的关节力矩上限，换算后仍受电流上限约束
 };
 axis_mit_cmd_t axis_mit_cmd;
 axis_mit_fb_t axis_mit_fb;

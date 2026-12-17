@@ -15,7 +15,7 @@ def compile_test(folder, name, sources, flags=CFLAGS):
 
 
 def control_tests(folder, cycles):
-    calibration = compile_test(folder, 'calib_test', ['axis/axis_encoder_calib.c', 'axis/axis_misc.c'])
+    calibration = compile_test(folder, 'calib_test', ['axis/axis_encoder_calib.c', 'axis/axis_encoder_pair.c', 'axis/axis_misc.c'])
     subprocess.run([calibration], check=True, timeout=60)
     axis = compile_test(folder, 'axis_test', ['app/sys_fault.c', *AXIS])
     subprocess.run([axis], check=True, timeout=30)

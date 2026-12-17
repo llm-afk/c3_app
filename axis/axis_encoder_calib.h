@@ -16,6 +16,8 @@ typedef struct {
     float settle_s;          // 对齐后等待稳定的时间 (s)
     float scan_rad_s;        // 扫描电角速度幅值 (rad/s)
     float ramp_s;            // 对齐电流从零平滑升到设定值的时间 (s)
+    uint16_t pair_turns;     // 0 单圈主轴校准；3～8 双角拟合，单向机械圈数
+    uint16_t skip_order;     // 主表不写入的机械阶次，0 保留全部，3～16 排除指定阶
 } axis_encoder_calib_cfg_t;
 
 typedef struct {
@@ -26,6 +28,8 @@ typedef struct {
 typedef struct {
     uint16_t pri_raw;
     bool pri_valid;
+    uint16_t sec_raw;
+    bool sec_valid;
 } axis_encoder_calib_fb_t;
 
 typedef enum {

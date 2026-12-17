@@ -157,7 +157,7 @@ static void retry_test(void)
     uint8_t value[4] = {1};
     CHECK(od_write(OD_RETRY_ENCODER, value, 1) == CS_ERR);
 
-    command(SYS_ZERO);
+    CHECK(sys_request(SYS_ZERO));
     ticks(10, false);
     CHECK(sys_params_status.request == (1u << PARAM_ENCODER));
     CHECK(sys_fb.op[OP_SAVE] == OP_RUNNING && !enabled);
@@ -207,7 +207,7 @@ static void zero_test(void)
     const uint16_t electrical=axis_encoder_cfg.electrical_zero;
     uint8_t value[4] = {2};
     CHECK(od_write(OD_SAVE,value,1)==CS_ERR && writes==before);
-    command(SYS_ZERO);
+    CHECK(sys_request(SYS_ZERO));
     service();
     CHECK(axis_fb.task==AXIS_TASK_ZERO && axis_fb.task_status==AXIS_TASK_SUCCESS);
     CHECK(axis_encoder_cfg.electrical_zero==electrical && axis_fb.position_rad==0 && writes>before);
@@ -465,6 +465,16 @@ static void parameter_test(const char *path, bool reboot)
     ticks(150,true);
     CHECK(axis_fb.state==AXIS_IDLE && !enabled && axis_config_valid());
     const unsigned count=sizeof parameter_cases/sizeof parameter_cases[0];
+    uint8_t pair[4] = {7};
+    if (!reboot) {
+        CHECK(od_write(0x2224,pair,2)==CS_W_ACK);
+        service();
+        uint8_t skip[4] = {15};
+        CHECK(od_write(0x2225,skip,2)==CS_W_ACK);
+        service();
+    }
+    CHECK(OD_read(0x2224,pair)==CS_R_ACK_2 && pair[0]==7 && pair[1]==0);
+    CHECK(OD_read(0x2225,pair)==CS_R_ACK_2 && pair[0]==15 && pair[1]==0);
     static const uint16_t encoder_values[] = {1,1,1234,4567,7890};
     for (unsigned i=0; i<5; ++i) {
         const unsigned width = i<2 ? 1 : 2;
@@ -486,7 +496,7 @@ static void parameter_test(const char *path, bool reboot)
         CHECK(node_id==127 && sys_params_status.loaded==expected && !sys_params_status.failed);
         for (unsigned i=0; i<count; ++i) check_field(parameter_cases[i].index,parameter_cases[i].sample);
         CHECK(!writes && !erases && !starts);
-        puts("PASS 45 SDO values recovered after power cycle without rewriting");
+        puts("PASS 47 SDO values recovered after power cycle without rewriting");
         return;
     }
     uint8_t data[4]={0};
@@ -524,7 +534,7 @@ static void parameter_test(const char *path, bool reboot)
     }
     CHECK(!starts);
     save_image(path);
-    puts("PASS 45 writable SDO parameters, widths, boundaries, invalid floats, repeated writes");
+    puts("PASS 47 writable SDO parameters, widths, boundaries, invalid floats, repeated writes");
 }
 
 int main(int argc, char **argv)

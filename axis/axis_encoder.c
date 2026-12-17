@@ -40,7 +40,14 @@ static uint16_t corrected(uint16_t angle)
 {
     const axis_encoder_cfg_t *c = &axis_encoder_cfg;
     if (c->table.length == AXIS_ENCODER_POINTS)
-        return axis_encoder_table_correct(&c->table, angle);
+    {
+        const uint16_t base = axis_encoder_table_correct(&c->table, angle);
+        if (!axis_encoder_paired(&c->table)) return base;
+        float x[4], error = 0;
+        axis_encoder_basis(angle, axis_encoder_fb.sec_raw, x);
+        for (unsigned i = 0; i < 4; i++) error += c->table.pair_q6[i] * x[i];
+        return (uint16_t)(base - (int)(error / 64.f + (error >= 0 ? .5f : -.5f)));
+    }
     if (c->sin2_counts == 0 && c->cos2_counts == 0) return angle;
     const axis_sincos_t v = axis_sincos((uint16_t)(2u * angle));
     return (uint16_t)(angle - (int)(c->sin2_counts*v.sin + c->cos2_counts*v.cos));
@@ -162,7 +169,7 @@ void axis_encoder_loop(void)
         axis_encoder_init();
         return;
     }
-    if (!axis_encoder_fb.pri_valid) {
+    if (!axis_encoder_fb.pri_valid || (axis_encoder_paired(&axis_encoder_cfg.table) && !axis_encoder_fb.sec_valid)) {
         // 保持输出，下一帧的增量会覆盖丢失的采样周期。
         enc.phase_error -= enc.counts_per_tick;
         return;

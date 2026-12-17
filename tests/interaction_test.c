@@ -26,7 +26,7 @@ static void message(unsigned action, float torque)
 {
     uint8_t data[16]={0}, reply[20];
     memcpy(data+8,&torque,4);
-    CHECK(sim_frame(0x101,data,16,reply)==(axis_fb.fault_latched ? 20 : 16));
+    CHECK(sim_frame(0x101,data,16,reply)==16);
     if (action) {
         uint8_t request[8]={CS_W_2,2,0x20,0,action};
         CHECK(sim_frame(0x601,request,8,reply)==8 && reply[0]==CS_W_ACK);
@@ -43,7 +43,7 @@ static void recover(void)
     step(100);
     CHECK(!axis_fb.fault_active);
     message(0,0);
-    message(SYS_CLEAR,0);
+    CHECK(sys_request(SYS_CLEAR));
     step(160);
     CHECK(!enabled && axis_fb.state==AXIS_IDLE && !axis_fb.fault);
 }

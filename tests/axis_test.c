@@ -155,7 +155,7 @@ static void test_protection(void)
     axis_protection_cfg.stall_speed_rad_s = 0.05f;
     simulate = locked = true;
     axis_cmd.mode = AXIS_MODE_MIT;
-    axis_cmd.mit.torque_nm = 12.6f;
+    axis_cmd.mit.torque_nm = 4.0f;
     run(40);
     CHECK(enabled && led == SYS_LED_ON);
     run(120);
@@ -166,7 +166,7 @@ static void test_protection(void)
     axis_protection_cfg.rated_rms_a = 2;
     axis_protection_cfg.thermal_tau_s = 0.1f;
     axis_cmd.mode = AXIS_MODE_MIT;
-    axis_cmd.mit.torque_nm = 15.75f;
+    axis_cmd.mit.torque_nm = 5.0f;
     run(80);
     CHECK(!enabled && axis_fb.fault == AXIS_FAULT_I2T);
     CHECK(sys_fault_status.last_trip.protection.thermal_load >= 1);
@@ -188,7 +188,7 @@ static void test_resistance(void)
     axis_resistance_cfg.series_ohm = 0.002f;
     axis_cmd.mode = AXIS_MODE_MIT;
     for (int k = 0; k < 12; ++k) {
-        axis_cmd.mit.torque_nm = (k % 2 == 0 ? 4 : 9) * 3.15f;
+        axis_cmd.mit.torque_nm = (k % 2 == 0 ? 4 : 9);
         run(132);
         CHECK(enabled);
     }
@@ -205,7 +205,7 @@ static void test_resistance(void)
     axis_resistance_cfg.winding_ref_ohm = 0;
     axis_cmd.mode = AXIS_MODE_MIT;
     for (int k=0; k<12; ++k) {
-        axis_cmd.mit.torque_nm = (k % 2 == 0 ? -4 : -9) * 3.15f;
+        axis_cmd.mit.torque_nm = (k % 2 == 0 ? -4 : -9);
         run(132);
     }
     CHECK(axis_fb.resistance.valid && !axis_fb.resistance.temperature_valid);
@@ -291,7 +291,7 @@ static void test_reset_required(axis_fault_t reason)
     } else if (reason == AXIS_FAULT_WINDING) {
         CHECK(enabled);
         for (int k=0; k<12 && enabled; ++k) {
-            axis_cmd.mit.torque_nm = (k%2 ? 9 : 4) * 3.15f;
+            axis_cmd.mit.torque_nm = (k%2 ? 9 : 4);
             run(132);
         }
         CHECK(sys_fault_status.last_trip.resistance.temperature_valid);
@@ -321,8 +321,8 @@ int main(int argc, char **argv)
     CHECK(axis_torque_valid());
     for (int i=-240; i<=240; ++i) {
         const float iq = i * .5f;
-        CHECK(fabsf(axis_torque_from_iq(iq)-iq*3.15f)<.0001f);
-        CHECK(fabsf(axis_torque_to_iq(iq*3.15f,120)-iq)<.0001f);
+        CHECK(fabsf(axis_torque_from_iq(iq)-iq)<.0001f);
+        CHECK(fabsf(axis_torque_to_iq(iq,120)-iq)<.0001f);
     }
     axis_torque_cfg.points[1].torque_nm=20;
     CHECK(axis_torque_from_iq(-5)==-10 && axis_torque_to_iq(10,10)==5);
@@ -393,17 +393,20 @@ int main(int argc, char **argv)
     axis_cmd.mode = AXIS_MODE_MIT;
     run(120);
     CHECK(!starts && !enabled && axis_fb.state == AXIS_IDLE);
-    CHECK(fabsf(axis_fb.kt_nm_a - 3.15f) < 0.00001f);
+    CHECK(fabsf(axis_fb.kt_nm_a - 1.0f) < 0.00001f);
     CHECK(axis_fb.current_offset.ia == bias);
     idle();
     axis_cmd.mode = AXIS_MODE_MIT;
     axis_cmd.mit.position_rad = axis_fb.position_rad + 1;
-    axis_cmd.mit.kp = 3.15f;
-    axis_cmd.mit.kd = 1.575f;
+    axis_cmd.mit.kp = 1.0f;
+    axis_cmd.mit.kd = 0.5f;
     axis_cmd.mit.speed_rad_s = 2;
-    axis_cmd.mit.torque_nm = 3.15f;
+    axis_cmd.mit.torque_nm = 1.0f;
     run(12);
     CHECK(enabled && axis_fb.state == AXIS_MIT && fabsf(axis_fb.iq_cmd_a - 3) < 0.001f);
+    axis_cmd.mit = (axis_mit_cmd_t){.torque_nm=30};
+    run(75);
+    CHECK(fabsf(axis_fb.iq_cmd_a - 30) < .001f);
     axis_cmd.mit.torque_nm = 999;
     run(125);
     CHECK(axis_fb.iq_cmd_a == 50 && axis_mit_output.torque_nm == 157.5f);

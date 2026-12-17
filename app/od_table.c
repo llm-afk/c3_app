@@ -32,7 +32,22 @@ bool OD_store(const OD_entry_t *entry, const uint8_t *data)
     return sys_write_param(entry->obj, data, entry->datasize);
 }
 
-static bool control(uint8_t *data) { return !data[1] && sys_request(data[0]); }
+// MC 控制字低字节为一次性命令，消费后清零。读回值不代表 MOS 状态。
+static uint16_t control_word;
+
+static bool control(uint8_t *data)
+{
+    sys_action_t action;
+    switch (data[0]) {
+        case 0x01: action = SYS_ENABLE; break;
+        case 0x02: action = SYS_DISABLE; break;
+        default: return false;
+    }
+    if (!sys_request(action)) return false;
+    control_word = (uint16_t)data[1] << 8;
+    return true;
+}
+
 static bool save(uint8_t *data) { return data[0] == 1 && sys_save_request(); }
 static bool apply_motor(uint8_t *data) { return data[0] == 1 && sys_apply_ident(); }
 static bool retry_encoder(uint8_t *data) { return data[0] == 1 && sys_retry_encoder_save(); }
@@ -115,7 +130,7 @@ static bool winding_c(uint8_t *data)
 // 索引严格递增。读取优先使用对象地址，无地址时调用取值函数。
 // 普通 ROM 写由系统保存，RAM 动作由回调提交。
 const OD_entry_t ODList[] = {
-    {0x2002, NULL,                                       2, ATTR_RAM | ATTR_W,              control},
+    {0x2002, &control_word,                              2, ATTR_RAM | ATTR_RW,             control},
     {0x2040, &node_id,                                   1, ATTR_ROM | ATTR_RW,             NULL},
     {0x2100, NULL,                                       2, ATTR_RAM | ATTR_R,              status},
     {0x2101, &sys_fb.op[OP_ZERO],                        1, ATTR_RAM | ATTR_R,              NULL},
@@ -153,6 +168,8 @@ const OD_entry_t ODList[] = {
     {0x2221, &axis_encoder_calib_cfg.ramp_s,             4, ATTR_ROM | ATTR_RW,             NULL},
     {0x2222, &axis_encoder_calib_cfg.settle_s,           4, ATTR_ROM | ATTR_RW,             NULL},
     {0x2223, &axis_encoder_calib_cfg.scan_rad_s,         4, ATTR_ROM | ATTR_RW,             NULL},
+    {0x2224, &axis_encoder_calib_cfg.pair_turns,         2, ATTR_ROM | ATTR_RW,             NULL},
+    {0x2225, &axis_encoder_calib_cfg.skip_order,         2, ATTR_ROM | ATTR_RW,             NULL},
 
     {0x2230, &axis_offline_ident_cfg.current_limit_a,    4, ATTR_ROM | ATTR_RW,             NULL},
     {0x2231, &axis_offline_ident_cfg.excitation_hz,      4, ATTR_ROM | ATTR_RW,             NULL},

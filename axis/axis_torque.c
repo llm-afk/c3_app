@@ -5,7 +5,7 @@
 // 临时线性标定，关节侧 N·m 与 q 轴峰值 A。测功机标定后可替换为非等距节点。
 axis_torque_cfg_t axis_torque_cfg = {
     .count = 4,
-    .points = {{0, 0}, {10, 31.5f}, {50, 157.5f}, {100, 315}},
+    .points = {{0, 0}, {10, 10}, {50, 50}, {100, 100}},
 };
 
 bool axis_torque_valid(void)
